@@ -4,6 +4,82 @@ lexis.hpp builds on df.hpp (`Column`, `DataFrame`, `Subset`, the `ValueColumn`
 and `IndexColumn` concepts). Like df.hpp it does not depend on R; the R
 binding (lexiscpp) only translates R objects into these types.
 
+# Lexis
+
+A `Lexis` class comprises
+- One or more timescales which are `ValueColumn`s. We assume that these all
+  have the same datatype.
+- `lex.dur`, a `ValueColumn` containing data the same type as the timescales
+- `lex.Cst` and `lex.Xst` are `IndexColumn`s
+- `states`: the allowed states, an `IndexColumn` without duplicates. Every
+  value of `lex.Cst` and `lex.Xst` must be one of them.
+- `transitions`: the allowed transitions, a list of state pairs
+  `(from, to)`, e.g. given as two `IndexColumn`s `from` and `to` of equal
+  length, one pair per row.
+  + Every pair is unique, `from != to`, and both `from` and `to` are in
+    `states`.
+  + A record with `lex.Cst != lex.Xst` makes the transition
+    `(lex.Cst, lex.Xst)`, which must be in `transitions`. A record with
+    `lex.Cst == lex.Xst` makes no transition.
+  + The transition id is the row index in `transitions`. Counting every kind
+    of transition (e.g. "healthy -> sick", "sick -> dead") is then one more
+    output dimension of size `n_transitions`.
+- An optional `IndexColumn` for merging with `merge_df`. Maybe simply named
+  `merge_index_column`. Its values are in `[0, n_merge_strata)`, where
+  `n_merge_strata` is the number of strata of `merge_df`. Absent when there
+  is no `merge_df`.
+- An optional `IndexColumn` for aggregating by strata. Maybe simply named
+  `aggregation_index_column`. Its values are in `[0, n_aggregation_strata)`,
+  where `n_aggregation_strata` is e.g. the number of rows of `aggre_by`.
+  Absent means a single stratum (no `aggre_by`).
+- `n_merge_strata` and `n_aggregation_strata` are stored with the columns, so
+  that the assertion below can check the ranges on its own.
+
+The two strata columns belong to a particular call (a particular `merge_df`
+and `aggre_by`), not to the records themselves. A `Lexis` object is therefore
+built per call; the R binding does this anyway.
+
+## Structure
+
+`Lexis` contains a `df::DataFrame` rather than inheriting from it.
+Inheriting would expose `add()` (adding columns after the checks done at
+construction) and `select()` (returning a plain `DataFrame` without the column
+roles), and would let any function taking a `DataFrame&` accept a `Lexis`
+without knowing which column is which. Instead `Lexis` holds:
+
+- a private `df::DataFrame` of its columns, exposed read-only via `frame()`
+  (e.g. for `frame().view(subset)`);
+- the roles: the time scale names, and which columns are `lex.dur`,
+  `lex.Cst`, `lex.Xst`, `merge_index_column`, and
+  `aggregation_index_column`;
+- `states`, `transitions`, `n_merge_strata`, and `n_aggregation_strata`.
+
+Columns are stored read-only (`Column::as_const()`): nothing in lexis.hpp
+writes to the records. The row subset to use (R's `subset`) is passed to the
+main function, not stored in `Lexis`.
+
+The constructor does the cheap checks, as `df::DataFrame` does: at least one
+time scale, unique non-empty time scale names, and equal column lengths.
+
+We do not use `lex.id` for anything right now.
+
+## Assertion
+
+We will write an optional assertion function, `assert_lexis`, which can be
+called to check the data passed to construct a `Lexis` object:
+
+- the time scales and `lex.dur` all have the same data type and no missing
+  (NaN, R's `NA`) or infinite values;
+- `lex.dur >= 0`. Whether `lex.dur == 0` is allowed is still to be decided
+  (zero-length records, e.g. death on the day of diagnosis, do occur);
+- `states` has no duplicates (`assert_index_column` with `unique`);
+- every value of `lex.Cst` and `lex.Xst` is in `states`;
+- `transitions` is proper (see above), and every observed transition is in
+  `transitions`;
+- `merge_index_column`, if present, is in `[0, n_merge_strata)`;
+- `aggregation_index_column`, if present, is in
+  `[0, n_aggregation_strata)`.
+
 # BoxSet
 
 A `BoxSet` is a set of n-dimensional boxes over named time scales. It is used
@@ -154,14 +230,15 @@ proper, e.g.
     `ts_age = ]53.0, 54.0], ts_cal = ]2004.0, 2005.0]`.
   + With integer time scales, the midpoint of a record-box need not be an
     integer. How `at="mid"` rounds is still to be decided.
-  + We will begin with the assumption that the stratifying columns in the
-    `merge_df` and the respective ones in `lexis` have been turned into one
-    vector of stratum indicators for `merge_df` (its IndexColumn) and another
-    for `lexis`. However, these are in general not the same as those we use
-    for aggregation.
+  + The stratifying columns of `merge_df` and the respective ones in `lexis`
+    have been turned into the IndexColumn of `merge_df` and the
+    `merge_index_column` of `Lexis`. These are in general not the same as
+    those we use for aggregation (`aggregation_index_column`).
   + We will assume that `merge_df` is sorted on its stratum IndexColumn first
-    and its box ids second. We also assume that the `lexis` records are
-    likewise sorted on their stratifying columns first and time scales second.
+    and its box ids second.
+  + The `lexis` records need not be sorted: processing is record-by-record.
+    Sorting them by `merge_index_column` may speed up the `merge_df` lookups
+    (better memory locality), but nothing assumes or checks it.
   + Finding no match for a record in `merge_df` should raise an informative
     error. The data of the guilty record (and also record-box) should be
     printed.
@@ -198,7 +275,10 @@ proper, e.g.
   + The output storage is an input argument of the main function. We only fill
     it.
   + Producing state-specific summary statistics is a matter of constructing
-    the stratifying integer vector using also `lex.Cst`. E.g. the amount of time
-    spent in each state.
+    the `aggregation_index_column` using also `lex.Cst`. E.g. the amount of
+    time spent in each state.
   + Producing the number of every kind of transition, e.g.
-    "healthy -> sick", "sick -> dead" is a matter of... this I need to think.
+    "healthy -> sick", "sick -> dead", uses the transition ids of
+    `transitions` (see Lexis): transition counts get one more output
+    dimension of size `n_transitions`, indexed by (aggregation stratum,
+    box id, transition id).
