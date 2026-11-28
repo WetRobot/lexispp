@@ -775,8 +775,14 @@ public:
   // id order. O(n_boxes * n_dims). See the BoxSet comment for the meaning.
   template <class F>
   void walk(std::span<const T> entry, T dur, F&& f) const {
+    walk(df::RangeSubset(0, n_boxes_), entry, dur, std::forward<F>(f));
+  }
+  // As above, restricted to the boxes in `boxes` (e.g. one stratum's rows of
+  // a MergeTable). The range must lie within [0, n_boxes).
+  template <class F>
+  void walk(df::RangeSubset boxes, std::span<const T> entry, T dur, F&& f) const {
     const std::size_t nd = n_dims();
-    for (std::size_t b = 0; b < n_boxes_; ++b) {
+    for (std::size_t b = boxes.begin_row(); b < boxes.end_row(); ++b) {
       T u_lo = T(0);
       T u_hi = dur;
       for (std::size_t d = 0; d < nd && u_lo < u_hi; ++d) {
@@ -792,8 +798,12 @@ public:
   // Call f(box) for every box containing `point`, in box id order.
   template <class F>
   void for_each_containing(std::span<const T> point, F&& f) const {
+    for_each_containing(df::RangeSubset(0, n_boxes_), point, std::forward<F>(f));
+  }
+  template <class F>
+  void for_each_containing(df::RangeSubset boxes, std::span<const T> point, F&& f) const {
     const std::size_t nd = n_dims();
-    for (std::size_t b = 0; b < n_boxes_; ++b) {
+    for (std::size_t b = boxes.begin_row(); b < boxes.end_row(); ++b) {
       bool inside = true;
       for (std::size_t d = 0; d < nd && inside; ++d) {
         inside = lo_[d][b] < point[d] && point[d] <= hi_[d][b];
@@ -807,8 +817,11 @@ public:
   // The box containing `point`, or nullopt if none. Throws
   // std::invalid_argument if several boxes contain it.
   std::optional<std::size_t> locate(std::span<const T> point) const {
+    return locate(df::RangeSubset(0, n_boxes_), point);
+  }
+  std::optional<std::size_t> locate(df::RangeSubset boxes, std::span<const T> point) const {
     std::optional<std::size_t> found;
-    for_each_containing(point, [&](std::size_t b) {
+    for_each_containing(boxes, point, [&](std::size_t b) {
       if (found) {
         std::ostringstream os;
         os << "point is contained in several boxes (" << *found << " and " << b
@@ -1156,6 +1169,455 @@ inline void assert_box_set_matches_lexis(const BoxSet& box_set, const Lexis& lx)
       detail::throw_box_set_error(os.str());
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// MergeTable
+// ---------------------------------------------------------------------------
+//
+// The values to merge onto the records (R's merge_df):
+//   - optionally, a stratum column: an IndexColumn of stratum ids in
+//     [0, n_strata), sorted. Absent means a single stratum;
+//   - optionally, a BoxSet over one or more time scales. Absent means the
+//     values do not depend on time;
+//   - one or more value columns (ValueColumns, e.g. h_exp).
+// At least one of the stratum column and the BoxSet is required.
+//
+// Rows are sorted by stratum first and box id second:
+//   - strata only: at most one row per stratum;
+//   - ListBoxes: row r is box r (of stratum stratum[r]); strata may have
+//     different boxes;
+//   - GridBoxes: the grid is shared by all strata; row r is cell
+//     r % n_boxes of stratum r / n_boxes, so n_rows == n_strata * n_boxes.
+//
+// The constructor builds offsets_, where stratum s has the rows
+// [offsets_[s], offsets_[s + 1]). This is the only data a MergeTable owns;
+// the columns are non-owning, like df::Column, and must outlive it.
+//
+// Looking up rows in hot loops: visit_typed<T>(f) calls f with a typed
+// MergeLookup, built once, whose locate(stratum, point) gives the row.
+
+// The BoxSet form of a MergeTable without a BoxSet.
+struct NoBoxes {};
+
+namespace detail {
+
+[[noreturn]] inline void throw_merge_table_error(const std::string& message) {
+  throw std::invalid_argument("MergeTable: " + message);
+}
+
+} // namespace detail
+
+// Typed row lookup in a MergeTable. B is ListBoxesOf<T>, GridBoxesOf<T>, or
+// NoBoxes. Non-owning: built by MergeTable::visit_typed, used within it.
+template <TimeType T, class B>
+class MergeLookup {
+public:
+  MergeLookup(const B& boxes, std::span<const std::size_t> offsets, std::size_t n_boxes)
+    : boxes_(&boxes), offsets_(offsets), n_boxes_(n_boxes) {}
+
+  std::size_t n_strata() const noexcept { return offsets_.size() - 1; }
+
+  // The rows of stratum s.
+  df::RangeSubset rows(std::size_t stratum) const {
+    check_stratum(stratum);
+    return df::RangeSubset(offsets_[stratum], offsets_[stratum + 1]);
+  }
+
+  // The row for stratum `stratum` (0 without strata) and `point` (one value
+  // per BoxSet dimension, in the BoxSet's dimension order; ignored without a
+  // BoxSet), or nullopt if there is none. Throws std::out_of_range if the
+  // stratum is not in [0, n_strata), and std::invalid_argument if several
+  // ListBoxes of the stratum contain the point.
+  std::optional<std::size_t> locate(std::size_t stratum, std::span<const T> point) const {
+    check_stratum(stratum);
+    if constexpr (std::same_as<B, NoBoxes>) {
+      (void)point;
+      if (offsets_[stratum] < offsets_[stratum + 1]) {
+        return offsets_[stratum];
+      }
+      return std::nullopt;
+    } else if constexpr (std::same_as<B, GridBoxesOf<T>>) {
+      if (const auto cell = boxes_->locate(point)) {
+        return stratum * n_boxes_ + *cell;
+      }
+      return std::nullopt;
+    } else {
+      // ListBoxes: box id == row.
+      return boxes_->locate(rows(stratum), point);
+    }
+  }
+
+  // The typed boxes (not for NoBoxes).
+  const B& boxes() const noexcept { return *boxes_; }
+
+private:
+  const B* boxes_;
+  std::span<const std::size_t> offsets_;
+  std::size_t n_boxes_;
+
+  void check_stratum(std::size_t stratum) const {
+    if (stratum >= n_strata()) {
+      std::ostringstream os;
+      os << "MergeTable: stratum " << stratum << " outside [0, " << n_strata() << ")";
+      throw std::out_of_range(os.str());
+    }
+  }
+};
+
+class MergeTable {
+public:
+  // Constructor arguments, intended for designated initialisers:
+  //
+  //   lexis::MergeTable mt({
+  //     .stratum_column = df::Column("sex", sex),
+  //     .n_strata = 2,
+  //     .box_set = lexis::GridBoxes({{"ts_age", df::Column("age", age_breaks)}}),
+  //     .value_columns = {df::Column("h_exp", h_exp)},
+  //   });
+  struct Args {
+    std::optional<df::Column> stratum_column = std::nullopt;
+    std::size_t n_strata = 1;
+    std::optional<BoxSet> box_set = std::nullopt;
+    std::vector<df::Column> value_columns = {};
+  };
+
+  // Throws std::invalid_argument if
+  //   - neither a stratum column nor a BoxSet is given;
+  //   - there is no value column;
+  //   - n_strata is 0, or not 1 without a stratum column;
+  //   - column names are empty or repeated, or the columns differ in length;
+  //   - the stratum column does not hold integers, is not sorted, or has a
+  //     value outside [0, n_strata);
+  //   - the number of rows does not fit the form: n_boxes rows (ListBoxes),
+  //     n_boxes rows per stratum (GridBoxes), or at most one row per stratum
+  //     (no BoxSet).
+  // These checks take one pass over the stratum column, which is needed
+  // anyway to build the row offsets.
+  explicit MergeTable(Args args)
+    : box_set_(std::move(args.box_set)), n_strata_(args.n_strata) {
+    const bool has_strata = args.stratum_column.has_value();
+    if (!has_strata && !box_set_) {
+      detail::throw_merge_table_error(
+        "a stratum column or a BoxSet (or both) is required");
+    }
+    if (args.value_columns.empty()) {
+      detail::throw_merge_table_error("at least one value column is required");
+    }
+    if (n_strata_ == 0) {
+      detail::throw_merge_table_error("n_strata must be at least 1");
+    }
+    if (!has_strata && n_strata_ != 1) {
+      std::ostringstream os;
+      os << "n_strata is " << n_strata_
+         << " but there is no stratum column; without one there is a single stratum";
+      detail::throw_merge_table_error(os.str());
+    }
+    if (has_strata && !args.stratum_column->holds<int>()) {
+      detail::throw_merge_table_error(
+        "the stratum column `" + args.stratum_column->name() + "` must hold integers");
+    }
+
+    std::vector<df::Column> cols;
+    if (has_strata) {
+      cols.push_back(args.stratum_column->as_const());
+    }
+    for (const auto& c : args.value_columns) {
+      cols.push_back(c.as_const());
+    }
+    try {
+      frame_ = df::DataFrame(std::move(cols));
+    } catch (const std::invalid_argument& e) {
+      detail::throw_merge_table_error(e.what());
+    }
+    has_stratum_column_ = has_strata;
+
+    const std::size_t n = frame_.n_rows();
+    if (box_set_) {
+      const std::size_t expected = box_set_->is_list()
+        ? box_set_->n_boxes()
+        : n_strata_ * box_set_->n_boxes();
+      if (n != expected) {
+        std::ostringstream os;
+        os << "the columns have " << n << " rows but ";
+        if (box_set_->is_list()) {
+          os << "the ListBoxes has " << box_set_->n_boxes()
+             << " boxes (one row per box)";
+        } else {
+          os << n_strata_ << " strata x " << box_set_->n_boxes()
+             << " grid cells need " << expected << " rows";
+        }
+        detail::throw_merge_table_error(os.str());
+      }
+    }
+
+    // Row offsets per stratum.
+    offsets_.assign(n_strata_ + 1, 0);
+    if (!has_strata) {
+      offsets_[1] = n;
+      return;
+    }
+    const df::Column& sc = frame_.column(0);
+    try {
+      df::assert_index_column(sc, n_strata_, {.sorted = true});
+    } catch (const std::invalid_argument& e) {
+      detail::throw_merge_table_error(std::string("the stratum column: ") + e.what());
+    }
+    sc.visit([&](auto s) {
+      for (std::size_t r = 0; r < n; ++r) {
+        ++offsets_[static_cast<std::size_t>(s[r]) + 1];
+      }
+    });
+    for (std::size_t k = 0; k < n_strata_; ++k) {
+      const std::size_t count = offsets_[k + 1];
+      if (box_set_ && box_set_->is_grid() && count != box_set_->n_boxes()) {
+        std::ostringstream os;
+        os << "stratum " << k << " has " << count << " rows; with a GridBoxes"
+           << " every stratum has one row per cell (" << box_set_->n_boxes() << ")";
+        detail::throw_merge_table_error(os.str());
+      }
+      if (!box_set_ && count > 1) {
+        std::ostringstream os;
+        os << "stratum " << k << " has " << count << " rows; without a BoxSet"
+           << " every stratum has at most one row";
+        detail::throw_merge_table_error(os.str());
+      }
+      offsets_[k + 1] += offsets_[k];
+    }
+  }
+
+  // The stratum column (if any) and the value columns, read-only.
+  const df::DataFrame& frame() const noexcept { return frame_; }
+  std::size_t n_rows() const noexcept { return frame_.n_rows(); }
+
+  bool has_stratum_column() const noexcept { return has_stratum_column_; }
+  // Throws std::logic_error if absent (meaning: a single stratum).
+  const df::Column& stratum_column() const {
+    if (!has_stratum_column_) {
+      throw std::logic_error("MergeTable: no stratum column");
+    }
+    return frame_.column(0);
+  }
+  std::size_t n_strata() const noexcept { return n_strata_; }
+
+  // The rows of stratum s: [offsets[s], offsets[s + 1]).
+  df::RangeSubset rows(std::size_t stratum) const {
+    if (stratum >= n_strata_) {
+      std::ostringstream os;
+      os << "MergeTable: stratum " << stratum << " outside [0, " << n_strata_ << ")";
+      throw std::out_of_range(os.str());
+    }
+    return df::RangeSubset(offsets_[stratum], offsets_[stratum + 1]);
+  }
+
+  bool has_box_set() const noexcept { return box_set_.has_value(); }
+  // Throws std::logic_error if absent (meaning: values constant in time).
+  const BoxSet& box_set() const {
+    if (!box_set_) {
+      throw std::logic_error("MergeTable: no BoxSet");
+    }
+    return *box_set_;
+  }
+
+  // Value columns, in the order given.
+  std::size_t n_value_columns() const noexcept {
+    return frame_.n_cols() - (has_stratum_column_ ? 1 : 0);
+  }
+  const df::Column& value_column(std::size_t i) const {
+    if (i >= n_value_columns()) {
+      throw std::out_of_range("MergeTable: value column index out of range");
+    }
+    return frame_.column(i + (has_stratum_column_ ? 1 : 0));
+  }
+  // Throws std::invalid_argument listing the names if there is none (or if
+  // `name` is the stratum column).
+  const df::Column& value_column(std::string_view name) const {
+    for (std::size_t i = 0; i < n_value_columns(); ++i) {
+      if (value_column(i).name() == name) {
+        return value_column(i);
+      }
+    }
+    std::ostringstream os;
+    os << "MergeTable has no value column `" << name << "`; value columns:";
+    for (std::size_t i = 0; i < n_value_columns(); ++i) {
+      os << " `" << value_column(i).name() << "`";
+    }
+    throw std::invalid_argument(os.str());
+  }
+
+  // Call f with a typed lookup (const MergeLookup<T, B>&, B being
+  // ListBoxesOf<T>, GridBoxesOf<T>, or NoBoxes), built once. Throws
+  // std::invalid_argument if the BoxSet's bounds do not hold T.
+  template <TimeType T, class F>
+  decltype(auto) visit_typed(F&& f) const {
+    const std::span<const std::size_t> offsets(offsets_);
+    if (!box_set_) {
+      const NoBoxes none;
+      const MergeLookup<T, NoBoxes> lookup(none, offsets, 0);
+      return std::invoke(f, lookup);
+    }
+    const std::size_t n_boxes = box_set_->n_boxes();
+    return box_set_->visit_typed<T>([&](const auto& b) -> decltype(auto) {
+      using B = std::remove_cvref_t<decltype(b)>;
+      const MergeLookup<T, B> lookup(b, offsets, n_boxes);
+      return std::invoke(f, lookup);
+    });
+  }
+
+private:
+  df::DataFrame frame_;
+  bool has_stratum_column_ = false;
+  std::optional<BoxSet> box_set_;
+  std::size_t n_strata_ = 1;
+  std::vector<std::size_t> offsets_;
+};
+
+// ---------------------------------------------------------------------------
+// MergeTable assertions
+// ---------------------------------------------------------------------------
+
+namespace detail {
+
+// Whether ListBoxes boxes a and b overlap (share a point with positive
+// volume): on every dimension lo_a < hi_b and lo_b < hi_a.
+template <TimeType T>
+bool boxes_overlap(const ListBoxesOf<T>& boxes, std::size_t a, std::size_t b) {
+  for (std::size_t d = 0; d < boxes.n_dims(); ++d) {
+    if (!(boxes.lo(a, d) < boxes.hi(b, d) && boxes.lo(b, d) < boxes.hi(a, d))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <TimeType T>
+void assert_no_overlap_within_strata(const MergeTable& mt, const ListBoxes& lb) {
+  const ListBoxesOf<T> boxes(lb);
+  for (std::size_t s = 0; s < mt.n_strata(); ++s) {
+    const auto rows = mt.rows(s);
+    for (std::size_t a = rows.begin_row(); a < rows.end_row(); ++a) {
+      for (std::size_t b = a + 1; b < rows.end_row(); ++b) {
+        if (boxes_overlap(boxes, a, b)) {
+          std::ostringstream os;
+          os << "boxes " << a << " and " << b << " (0-based rows)";
+          if (mt.has_stratum_column()) {
+            os << " of stratum " << s;
+          }
+          os << " overlap; a point must lie in at most one box";
+          throw_merge_table_error(os.str());
+        }
+      }
+    }
+  }
+}
+
+} // namespace detail
+
+// Check that a MergeTable is proper. Optional: nothing calls it implicitly.
+//
+//   - the BoxSet, if any, passes assert_box_set;
+//   - the value columns have no missing (NaN, R's NA) or infinite values;
+//   - ListBoxes: boxes of the same stratum do not overlap. O(m^2) per
+//     stratum of m boxes.
+//
+// (The stratum column's type, order, and range, and the number of rows per
+// stratum, are already checked by the constructor.)
+inline void assert_merge_table(const MergeTable& mt) {
+  if (mt.has_box_set()) {
+    assert_box_set(mt.box_set());
+  }
+  for (std::size_t i = 0; i < mt.n_value_columns(); ++i) {
+    try {
+      df::assert_value_column(mt.value_column(i));
+    } catch (const std::invalid_argument& e) {
+      detail::throw_merge_table_error(e.what());
+    }
+  }
+  if (mt.has_box_set() && mt.box_set().is_list()) {
+    mt.box_set().visit([&](const auto& b) {
+      if constexpr (std::same_as<std::remove_cvref_t<decltype(b)>, ListBoxes>) {
+        if (mt.box_set().bound_columns().front()->holds<double>()) {
+          detail::assert_no_overlap_within_strata<double>(mt, b);
+        } else {
+          detail::assert_no_overlap_within_strata<int>(mt, b);
+        }
+      }
+    });
+  }
+}
+
+namespace detail {
+
+[[noreturn]] inline void throw_join_error(const std::string& message) {
+  throw std::invalid_argument("Lexis and MergeTable: " + message);
+}
+
+} // namespace detail
+
+// Check that a Lexis and a MergeTable fit together. Optional: nothing calls
+// it implicitly.
+//
+//   - the subset selects rows within [0, lexis.n_rows());
+//   - time scales (if the MergeTable has a BoxSet): every time scale of the
+//     BoxSet is a time scale of the Lexis with the same data type
+//     (assert_box_set_matches_lexis);
+//   - strata: the MergeTable has a stratum column exactly when the Lexis has
+//     a merge_index_column, and then n_merge_strata == n_strata;
+//   - strata: every merge stratum of the records in `subset` has at least
+//     one row in the MergeTable (and is in [0, n_strata)).
+//
+// Row indices in error messages refer to the whole Lexis.
+inline void assert_lexis_and_merge_df(
+  const Lexis& lx,
+  const MergeTable& mt,
+  const df::Subset& subset
+) {
+  df::assert_subset(subset, lx.n_rows(), "subset");
+  if (mt.has_box_set()) {
+    assert_box_set_matches_lexis(mt.box_set(), lx);
+  }
+  if (mt.has_stratum_column() && !lx.has_merge_index_column()) {
+    detail::throw_join_error(
+      "the MergeTable has a stratum column (`" + mt.stratum_column().name() +
+      "`) but the Lexis has no merge_index_column");
+  }
+  if (!mt.has_stratum_column() && lx.has_merge_index_column()) {
+    detail::throw_join_error(
+      "the Lexis has a merge_index_column (`" + lx.merge_index_column().name() +
+      "`) but the MergeTable has no stratum column");
+  }
+  if (!mt.has_stratum_column()) {
+    return;
+  }
+  if (lx.n_merge_strata() != mt.n_strata()) {
+    std::ostringstream os;
+    os << "the Lexis has n_merge_strata = " << lx.n_merge_strata()
+       << " but the MergeTable has n_strata = " << mt.n_strata();
+    detail::throw_join_error(os.str());
+  }
+  const df::Column& mic = lx.merge_index_column();
+  mic.visit([&](auto s) {
+    detail::for_each_row(subset, [&](std::size_t row) {
+      const auto k = s[row];
+      std::ostringstream os;
+      if (k < 0 || static_cast<std::size_t>(k) >= mt.n_strata()) {
+        os << "column `" << mic.name() << "` has merge stratum " << +k
+           << " at row index " << row << " (0-based), outside [0, "
+           << mt.n_strata() << ")";
+        detail::throw_join_error(os.str());
+      }
+      if (mt.rows(static_cast<std::size_t>(k)).size() == 0) {
+        os << "the record at row index " << row << " (0-based) has merge stratum "
+           << +k << " (column `" << mic.name() << "`), which has no rows in the"
+           << " MergeTable";
+        detail::throw_join_error(os.str());
+      }
+    });
+  });
+}
+
+inline void assert_lexis_and_merge_df(const Lexis& lx, const MergeTable& mt) {
+  assert_lexis_and_merge_df(lx, mt, df::full_subset(lx.n_rows()));
 }
 
 } // namespace lexis
