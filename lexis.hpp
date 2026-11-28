@@ -4,8 +4,8 @@
 // bindings translate their objects into df::Column / df::DataFrame and the
 // types below.
 
-#ifndef LEXIS_LEXIS_HPP
-#define LEXIS_LEXIS_HPP
+#ifndef LEXIS_HPP
+#define LEXIS_HPP
 
 #include "df/df.hpp"
 
@@ -1160,4 +1160,4 @@ inline void assert_box_set_matches_lexis(const BoxSet& box_set, const Lexis& lx)
 
 } // namespace lexis
 
-#endif // LEXIS_LEXIS_HPP
+#endif // LEXIS_HPP
