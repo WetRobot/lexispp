@@ -16,6 +16,7 @@ A `Lexis` class comprises
 - `transitions`: the allowed transitions, a list of state pairs
   `(from, to)`, e.g. given as two `IndexColumn`s `from` and `to` of equal
   length, one pair per row.
+  + Mandatory: at least one transition must be defined.
   + Every pair is unique, `from != to`, and both `from` and `to` are in
     `states`.
   + A record with `lex.Cst != lex.Xst` makes the transition
@@ -59,19 +60,29 @@ writes to the records. The row subset to use (R's `subset`) is passed to the
 main function, not stored in `Lexis`.
 
 The constructor does the cheap checks, as `df::DataFrame` does: at least one
-time scale, unique non-empty time scale names, and equal column lengths.
+time scale, at least one state, at least one transition, unique non-empty
+column names, and equal column lengths. It also checks that `lex.Cst`,
+`lex.Xst`, `states`, `transitions`, and the strata columns hold integers, and
+that `transitions` `from` and `to` have equal length.
 
 We do not use `lex.id` for anything right now.
 
 ## Assertion
 
-We will write an optional assertion function, `assert_lexis`, which can be
-called to check the data passed to construct a `Lexis` object:
+An optional assertion function, `assert_lexis(lexis, subset)`, which can be
+called to check the data passed to construct a `Lexis` object.
 
+The checks on the records are restricted to the rows selected by `subset`
+(default: all rows), i.e. the rows the main function will use. A `Lexis` may
+therefore keep records which fail these checks (e.g. `lex.dur == 0`) as long
+as the subset excludes them: we can both keep them and not make use of them.
+Row indices in error messages refer to the whole `Lexis`.
+
+- `subset` selects rows within `[0, n_rows)`;
 - the time scales and `lex.dur` all have the same data type and no missing
   (NaN, R's `NA`) or infinite values;
-- `lex.dur >= 0`. Whether `lex.dur == 0` is allowed is still to be decided
-  (zero-length records, e.g. death on the day of diagnosis, do occur);
+- `lex.dur > 0`. Zero-length records (e.g. death on the day of diagnosis) are
+  an error; exclude them via `subset`;
 - `states` has no duplicates (`assert_index_column` with `unique`);
 - every value of `lex.Cst` and `lex.Xst` is in `states`;
 - `transitions` is proper (see above), and every observed transition is in
