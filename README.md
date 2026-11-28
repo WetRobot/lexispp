@@ -129,18 +129,31 @@ the concrete form.
     breaks would allow O(1) lookup; this is a possible later optimisation.
   + The box id is the flattened cell index, first dimension slowest
     (row-major), e.g. `age_idx * k_cal + cal_idx`.
-  + `to_list()` gives the same boxes in `ListBoxes` form, e.g. for writing the
-    `*_start` / `*_stop` columns of the output.
+  + `to_list<T>()` gives the same boxes in list form, e.g. for writing the
+    `*_start` / `*_stop` columns of the output. Since `Column`s do not own
+    data, it returns a `ListBounds<T>` holding the bounds, whose `boxes()`
+    gives a `ListBoxes` over them.
+  + At most 16 dimensions (walking uses fixed-size scratch space).
 
 Further forms (e.g. a grid plus a mapping from cells to box ids) can be added
 later without breaking callers.
 
 ## Interface
 
-- `n_dims()`, `time_scale(d)`, `n_boxes()`, `lo(box, d)`, `hi(box, d)`.
-- Walking a record: given a record's entry point (one value per time scale)
-  and `lex.dur`, enumerate the pieces `(box_id, u_lo, u_hi)` of the record
-  which fall in each box, where `u` is time since the record's entry.
+- `n_dims()`, `time_scale(d)`, `n_boxes()`, `lo(box, d)`, `hi(box, d)`
+  (bounds as `double`, for messages and output).
+- `visit_typed<T>(f)` builds a typed view once (`ListBoxesOf<T>` or
+  `GridBoxesOf<T>`, holding plain spans) and calls `f` with it. Walking and
+  locating are done on these views, so the hot loop does no type dispatch.
+- Walking a record: given a record's entry point (one value per BoxSet
+  dimension) and `lex.dur`, enumerate the pieces `(box_id, u_lo, u_hi)` of
+  the record which fall in each box, where `u` is time since the record's
+  entry. A piece covers `u` in `]u_lo, u_hi]`; the record's exit (e.g. an
+  event) is in that box exactly when `u_hi == lex.dur`.
+  + Both forms compute `u_lo = max(0, max_d(lo_d - entry_d))` and
+    `u_hi = min(lex.dur, min_d(hi_d - entry_d))` with the same expressions,
+    so a `GridBoxes` and its `to_list()` give identical pieces, also in
+    floating point, and the pieces of adjacent boxes meet exactly.
   + `ListBoxes`: scan all boxes and clip the record against each one,
     O(n_boxes) per record. A record may contribute to several overlapping
     boxes.
@@ -165,17 +178,19 @@ later without breaking callers.
 Optional run-time assertions, in the style of df.hpp (nothing calls them
 implicitly; they throw `std::invalid_argument` with an informative message):
 
+The constructors of `ListBoxes` and `GridBoxes` do the cheap structural
+checks: at least one dimension, non-empty and unique time scale names, `lo`
+and `hi` Columns of equal length (`ListBoxes`), and at least two breaks per
+dimension and at most 16 dimensions (`GridBoxes`).
+
 - `assert_box_set(box_set)`: the BoxSet is proper.
   + All bounds or breaks of all dimensions have the same data type.
   + No missing (NaN, R's `NA`) or infinite values.
-  + Time scale names are non-empty and unique.
-  + `ListBoxes`: all `lo` and `hi` Columns have the same length, and
-    `lo < hi` for every box and dimension.
-  + `GridBoxes`: every `breaks` Column has at least two values and is strictly
-    increasing.
-- A separate assertion that a BoxSet matches the records: every time scale of
-  the BoxSet exists among the records' columns and has the same data type as
-  the BoxSet's bounds.
+  + `ListBoxes`: `lo < hi` for every box and dimension.
+  + `GridBoxes`: every `breaks` Column is strictly increasing.
+- `assert_box_set_matches_lexis(box_set, lexis)`: the BoxSet matches the
+  records: every time scale of the BoxSet is a time scale of the `Lexis` and
+  has the same data type as the BoxSet's bounds.
 
 # merge_df
 

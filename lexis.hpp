@@ -10,15 +10,20 @@
 #include "df/df.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
+#include <functional>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace lexis {
@@ -519,6 +524,638 @@ inline void assert_lexis(const Lexis& lx, const df::Subset& subset) {
 // assert_lexis over all rows.
 inline void assert_lexis(const Lexis& lx) {
   assert_lexis(lx, df::full_subset(lx.n_rows()));
+}
+
+// ---------------------------------------------------------------------------
+// BoxSet
+// ---------------------------------------------------------------------------
+//
+// A set of n-dimensional boxes over named time scales, used for boxing (the
+// boxes we aggregate over) and in merge_df. Every interval is right-inclusive,
+// ]lo, hi]. A box is unbounded on every time scale which is not one of its
+// dimensions.
+//
+// Two forms, held by the class BoxSet (decided at run time, like df::Subset):
+//   - ListBoxes: one box per row; each dimension has a `lo` and a `hi`
+//     Column. Boxes may overlap or leave gaps. Box id = row index.
+//   - GridBoxes: the product of per-dimension breaks; k + 1 breaks give k
+//     intervals. A partition. Box id = flattened cell index, first dimension
+//     slowest (row-major).
+//
+// Bounds and breaks are type-erased df::Columns (double or int). For hot
+// loops, BoxSet::visit_typed<T>(f) builds a typed view once (ListBoxesOf<T>
+// or GridBoxesOf<T>, holding plain spans) and calls f with it.
+//
+// Walking a record: a record enters at point `entry` (one value per BoxSet
+// dimension, in the BoxSet's dimension order) and lasts `dur`. In terms of
+// u, the time since entry, the record covers u in ]0, dur], and its point on
+// dimension d is entry[d] + u. walk(entry, dur, f) calls f(box, u_lo, u_hi)
+// for every box the record passes through with positive length: the piece
+// covers u in ]u_lo, u_hi]. The record's exit (e.g. an event) is in that box
+// exactly when u_hi == dur.
+//
+// Both forms compute u_lo = max(0, max_d(lo_d - entry[d])) and
+// u_hi = min(dur, min_d(hi_d - entry[d])) with the same expressions, so a
+// GridBoxes and its to_list() give identical pieces, also in floating point,
+// and the pieces of adjacent boxes meet exactly.
+//
+// The constructors do cheap structural checks; the data checks (types match,
+// no NaN or infinite values, lo < hi, increasing breaks) are done by the
+// optional assert_box_set().
+
+// The time types supported: those a df::Column can hold.
+template <class T>
+concept TimeType = std::same_as<T, double> || std::same_as<T, int>;
+
+namespace detail {
+
+[[noreturn]] inline void throw_box_set_error(const std::string& message) {
+  throw std::invalid_argument("BoxSet: " + message);
+}
+
+template <class T>
+constexpr const char* time_type_name() {
+  return std::same_as<T, double> ? "double" : "int";
+}
+
+// The data of a Column as std::span<const T>; throws if it holds another
+// element type.
+template <TimeType T>
+std::span<const T> span_of(const df::Column& c, std::string_view what) {
+  return c.visit([&](auto s) -> std::span<const T> {
+    if constexpr (std::same_as<typename decltype(s)::value_type, T>) {
+      return s;
+    } else {
+      std::ostringstream os;
+      os << what << " holds " << (c.holds<double>() ? "double" : "int")
+         << ", not " << time_type_name<T>();
+      throw_box_set_error(os.str());
+    }
+  });
+}
+
+inline double value_as_double(const df::Column& c, std::size_t i) {
+  return c.visit([&](auto s) { return static_cast<double>(s[i]); });
+}
+
+inline void check_dim_names(const std::vector<std::string>& names) {
+  if (names.empty()) {
+    throw_box_set_error("at least one dimension is required");
+  }
+  for (std::size_t d = 0; d < names.size(); ++d) {
+    if (names[d].empty()) {
+      throw_box_set_error("time scale names must be non-empty");
+    }
+    for (std::size_t e = 0; e < d; ++e) {
+      if (names[e] == names[d]) {
+        throw_box_set_error("duplicate time scale `" + names[d] + "`");
+      }
+    }
+  }
+}
+
+} // namespace detail
+
+// A dimension of a ListBoxes: box b covers ]lo[b], hi[b]] on `time_scale`.
+struct ListDim {
+  std::string time_scale;
+  df::Column lo;
+  df::Column hi;
+};
+
+// A dimension of a GridBoxes: breaks b_0 < b_1 < ... < b_k give the k
+// intervals ]b_i, b_{i+1}] on `time_scale`.
+struct GridDim {
+  std::string time_scale;
+  df::Column breaks;
+};
+
+class ListBoxes {
+public:
+  // Throws std::invalid_argument if there is no dimension, a time scale name
+  // is empty or repeated, or the lo and hi Columns differ in length.
+  explicit ListBoxes(std::vector<ListDim> dims) {
+    std::vector<std::string> names;
+    for (const auto& d : dims) {
+      names.push_back(d.time_scale);
+    }
+    detail::check_dim_names(names);
+    n_boxes_ = dims.front().lo.size();
+    for (auto& d : dims) {
+      if (d.lo.size() != n_boxes_ || d.hi.size() != n_boxes_) {
+        std::ostringstream os;
+        os << "dimension `" << d.time_scale << "` has " << d.lo.size()
+           << " lo and " << d.hi.size() << " hi values; expected " << n_boxes_;
+        detail::throw_box_set_error(os.str());
+      }
+      dims_.push_back({std::move(d.time_scale), d.lo.as_const(), d.hi.as_const()});
+    }
+  }
+
+  std::size_t n_dims() const noexcept { return dims_.size(); }
+  std::size_t n_boxes() const noexcept { return n_boxes_; }
+  const std::string& time_scale(std::size_t d) const { return dims_.at(d).time_scale; }
+  const std::vector<ListDim>& dims() const noexcept { return dims_; }
+
+  // Bounds as double, for messages and output. Use ListBoxesOf<T> in loops.
+  double lo(std::size_t box, std::size_t d) const {
+    return detail::value_as_double(dims_.at(d).lo, box);
+  }
+  double hi(std::size_t box, std::size_t d) const {
+    return detail::value_as_double(dims_.at(d).hi, box);
+  }
+
+private:
+  std::vector<ListDim> dims_;
+  std::size_t n_boxes_ = 0;
+};
+
+class GridBoxes {
+public:
+  // At most this many dimensions (walking uses fixed-size scratch space).
+  static constexpr std::size_t max_dims = 16;
+
+  // Throws std::invalid_argument if there is no dimension or more than
+  // max_dims, a time scale name is empty or repeated, or a breaks Column has
+  // fewer than two values.
+  explicit GridBoxes(std::vector<GridDim> dims) {
+    std::vector<std::string> names;
+    for (const auto& d : dims) {
+      names.push_back(d.time_scale);
+    }
+    detail::check_dim_names(names);
+    if (dims.size() > max_dims) {
+      std::ostringstream os;
+      os << "a GridBoxes has at most " << max_dims << " dimensions; got "
+         << dims.size();
+      detail::throw_box_set_error(os.str());
+    }
+    for (auto& d : dims) {
+      if (d.breaks.size() < 2) {
+        detail::throw_box_set_error(
+          "dimension `" + d.time_scale + "` needs at least two breaks");
+      }
+      n_intervals_.push_back(d.breaks.size() - 1);
+      dims_.push_back({std::move(d.time_scale), d.breaks.as_const()});
+    }
+    // Row-major strides: the last dimension varies fastest.
+    strides_.assign(dims_.size(), 1);
+    for (std::size_t d = dims_.size() - 1; d > 0; --d) {
+      strides_[d - 1] = strides_[d] * n_intervals_[d];
+    }
+    n_boxes_ = strides_[0] * n_intervals_[0];
+  }
+
+  std::size_t n_dims() const noexcept { return dims_.size(); }
+  std::size_t n_boxes() const noexcept { return n_boxes_; }
+  const std::string& time_scale(std::size_t d) const { return dims_.at(d).time_scale; }
+  const std::vector<GridDim>& dims() const noexcept { return dims_; }
+
+  // The number of intervals (breaks - 1) on dimension d.
+  std::size_t n_intervals(std::size_t d) const { return n_intervals_.at(d); }
+  std::size_t stride(std::size_t d) const { return strides_.at(d); }
+
+  // The interval index of `box` on dimension d.
+  std::size_t interval_index(std::size_t box, std::size_t d) const {
+    return (box / strides_.at(d)) % n_intervals_.at(d);
+  }
+
+  double lo(std::size_t box, std::size_t d) const {
+    return detail::value_as_double(dims_.at(d).breaks, interval_index(box, d));
+  }
+  double hi(std::size_t box, std::size_t d) const {
+    return detail::value_as_double(dims_.at(d).breaks, interval_index(box, d) + 1);
+  }
+
+private:
+  std::vector<GridDim> dims_;
+  std::vector<std::size_t> n_intervals_;
+  std::vector<std::size_t> strides_;
+  std::size_t n_boxes_ = 0;
+};
+
+// Owning list-form bounds, e.g. from BoxSet::to_list(). boxes() gives a
+// (non-owning) ListBoxes over them; this object must outlive it.
+template <TimeType T>
+struct ListBounds {
+  std::vector<std::string> time_scales;
+  std::vector<std::vector<T>> lo;  // lo[d][box]
+  std::vector<std::vector<T>> hi;  // hi[d][box]
+
+  ListBoxes boxes() const& {
+    std::vector<ListDim> dims;
+    for (std::size_t d = 0; d < time_scales.size(); ++d) {
+      dims.push_back({time_scales[d],
+                      df::Column(time_scales[d] + "_start", lo[d]),
+                      df::Column(time_scales[d] + "_stop", hi[d])});
+    }
+    return ListBoxes(std::move(dims));
+  }
+  ListBoxes boxes() const&& = delete;
+};
+
+// Typed view of a ListBoxes. Non-owning; built once per call, used in loops.
+template <TimeType T>
+class ListBoxesOf {
+public:
+  // Throws std::invalid_argument if a bound does not hold T.
+  explicit ListBoxesOf(const ListBoxes& boxes) : n_boxes_(boxes.n_boxes()) {
+    for (const auto& d : boxes.dims()) {
+      lo_.push_back(detail::span_of<T>(d.lo, "dimension `" + d.time_scale + "` lo"));
+      hi_.push_back(detail::span_of<T>(d.hi, "dimension `" + d.time_scale + "` hi"));
+    }
+  }
+
+  std::size_t n_dims() const noexcept { return lo_.size(); }
+  std::size_t n_boxes() const noexcept { return n_boxes_; }
+  T lo(std::size_t box, std::size_t d) const { return lo_[d][box]; }
+  T hi(std::size_t box, std::size_t d) const { return hi_[d][box]; }
+
+  // Call f(box, u_lo, u_hi) for every box the record passes through, in box
+  // id order. O(n_boxes * n_dims). See the BoxSet comment for the meaning.
+  template <class F>
+  void walk(std::span<const T> entry, T dur, F&& f) const {
+    const std::size_t nd = n_dims();
+    for (std::size_t b = 0; b < n_boxes_; ++b) {
+      T u_lo = T(0);
+      T u_hi = dur;
+      for (std::size_t d = 0; d < nd && u_lo < u_hi; ++d) {
+        u_lo = std::max(u_lo, static_cast<T>(lo_[d][b] - entry[d]));
+        u_hi = std::min(u_hi, static_cast<T>(hi_[d][b] - entry[d]));
+      }
+      if (u_lo < u_hi) {
+        f(b, u_lo, u_hi);
+      }
+    }
+  }
+
+  // Call f(box) for every box containing `point`, in box id order.
+  template <class F>
+  void for_each_containing(std::span<const T> point, F&& f) const {
+    const std::size_t nd = n_dims();
+    for (std::size_t b = 0; b < n_boxes_; ++b) {
+      bool inside = true;
+      for (std::size_t d = 0; d < nd && inside; ++d) {
+        inside = lo_[d][b] < point[d] && point[d] <= hi_[d][b];
+      }
+      if (inside) {
+        f(b);
+      }
+    }
+  }
+
+  // The box containing `point`, or nullopt if none. Throws
+  // std::invalid_argument if several boxes contain it.
+  std::optional<std::size_t> locate(std::span<const T> point) const {
+    std::optional<std::size_t> found;
+    for_each_containing(point, [&](std::size_t b) {
+      if (found) {
+        std::ostringstream os;
+        os << "point is contained in several boxes (" << *found << " and " << b
+           << "); a unique box was required";
+        detail::throw_box_set_error(os.str());
+      }
+      found = b;
+    });
+    return found;
+  }
+
+private:
+  std::vector<std::span<const T>> lo_;
+  std::vector<std::span<const T>> hi_;
+  std::size_t n_boxes_;
+};
+
+// Typed view of a GridBoxes. Non-owning; built once per call, used in loops.
+template <TimeType T>
+class GridBoxesOf {
+public:
+  // Throws std::invalid_argument if breaks do not hold T.
+  explicit GridBoxesOf(const GridBoxes& boxes) : grid_(&boxes) {
+    for (const auto& d : boxes.dims()) {
+      breaks_.push_back(
+        detail::span_of<T>(d.breaks, "dimension `" + d.time_scale + "` breaks"));
+    }
+  }
+
+  std::size_t n_dims() const noexcept { return breaks_.size(); }
+  std::size_t n_boxes() const noexcept { return grid_->n_boxes(); }
+  T lo(std::size_t box, std::size_t d) const {
+    return breaks_[d][grid_->interval_index(box, d)];
+  }
+  T hi(std::size_t box, std::size_t d) const {
+    return breaks_[d][grid_->interval_index(box, d) + 1];
+  }
+
+  // Call f(box, u_lo, u_hi) for every cell the record passes through, in
+  // time order. O(d log k) to find the first cell, O(d) per cell crossed.
+  template <class F>
+  void walk(std::span<const T> entry, T dur, F&& f) const {
+    const std::size_t nd = n_dims();
+
+    // The record can only be inside the grid once it has reached the first
+    // break on every dimension.
+    T u = T(0);
+    for (std::size_t d = 0; d < nd; ++d) {
+      u = std::max(u, static_cast<T>(breaks_[d].front() - entry[d]));
+    }
+    if (!(u < dur)) {
+      return;
+    }
+
+    // The cell just after u: on each dimension the last interval whose lower
+    // break satisfies b - entry <= u.
+    std::array<std::size_t, GridBoxes::max_dims> idx{};
+    for (std::size_t d = 0; d < nd; ++d) {
+      const auto& b = breaks_[d];
+      const auto it = std::partition_point(b.begin(), b.end(), [&](T x) {
+        return static_cast<T>(x - entry[d]) <= u;
+      });
+      const auto n_le = static_cast<std::size_t>(it - b.begin());  // >= 1
+      if (n_le >= b.size()) {
+        return;  // past the last break on d; the record never comes back
+      }
+      idx[d] = n_le - 1;
+    }
+
+    for (;;) {
+      T u_lo = T(0);
+      T u_hi = dur;
+      std::size_t box = 0;
+      for (std::size_t d = 0; d < nd; ++d) {
+        u_lo = std::max(u_lo, static_cast<T>(breaks_[d][idx[d]] - entry[d]));
+        u_hi = std::min(u_hi, static_cast<T>(breaks_[d][idx[d] + 1] - entry[d]));
+        box += idx[d] * grid_->stride(d);
+      }
+      if (u_lo < u_hi) {
+        f(box, u_lo, u_hi);
+      }
+      if (!(u_hi < dur)) {
+        return;
+      }
+      // Step into the next cell on every dimension whose upper break was
+      // reached at u_hi.
+      for (std::size_t d = 0; d < nd; ++d) {
+        if (static_cast<T>(breaks_[d][idx[d] + 1] - entry[d]) == u_hi) {
+          if (++idx[d] + 1 >= breaks_[d].size()) {
+            return;  // left the grid
+          }
+        }
+      }
+    }
+  }
+
+  // The cell containing `point`, or nullopt if it is outside the grid.
+  // O(d log k).
+  std::optional<std::size_t> locate(std::span<const T> point) const {
+    std::size_t box = 0;
+    for (std::size_t d = 0; d < n_dims(); ++d) {
+      const auto& b = breaks_[d];
+      // First break >= point: the interval ]b[j-1], b[j]] contains point.
+      const auto j = static_cast<std::size_t>(
+        std::lower_bound(b.begin(), b.end(), point[d]) - b.begin());
+      if (j == 0 || j >= b.size()) {
+        return std::nullopt;
+      }
+      box += (j - 1) * grid_->stride(d);
+    }
+    return box;
+  }
+
+  template <class F>
+  void for_each_containing(std::span<const T> point, F&& f) const {
+    if (const auto box = locate(point)) {
+      f(*box);
+    }
+  }
+
+private:
+  const GridBoxes* grid_;
+  std::vector<std::span<const T>> breaks_;
+};
+
+class BoxSet {
+public:
+  BoxSet(ListBoxes boxes) : form_(std::move(boxes)) {}
+  BoxSet(GridBoxes boxes) : form_(std::move(boxes)) {}
+
+  bool is_list() const noexcept { return std::holds_alternative<ListBoxes>(form_); }
+  bool is_grid() const noexcept { return std::holds_alternative<GridBoxes>(form_); }
+
+  std::size_t n_dims() const {
+    return std::visit([](const auto& b) { return b.n_dims(); }, form_);
+  }
+  std::size_t n_boxes() const {
+    return std::visit([](const auto& b) { return b.n_boxes(); }, form_);
+  }
+  const std::string& time_scale(std::size_t d) const {
+    return std::visit(
+      [&](const auto& b) -> const std::string& { return b.time_scale(d); }, form_);
+  }
+  std::vector<std::string> time_scales() const {
+    std::vector<std::string> out;
+    for (std::size_t d = 0; d < n_dims(); ++d) {
+      out.push_back(time_scale(d));
+    }
+    return out;
+  }
+  // The dimension index of time scale `name`, or nullopt.
+  std::optional<std::size_t> dim_index(std::string_view name) const {
+    for (std::size_t d = 0; d < n_dims(); ++d) {
+      if (time_scale(d) == name) {
+        return d;
+      }
+    }
+    return std::nullopt;
+  }
+
+  // Bounds as double, for messages and output.
+  double lo(std::size_t box, std::size_t d) const {
+    return std::visit([&](const auto& b) { return b.lo(box, d); }, form_);
+  }
+  double hi(std::size_t box, std::size_t d) const {
+    return std::visit([&](const auto& b) { return b.hi(box, d); }, form_);
+  }
+
+  // All bounds / breaks Columns, e.g. for checking their types and values.
+  std::vector<const df::Column*> bound_columns() const {
+    std::vector<const df::Column*> out;
+    if (const auto* l = std::get_if<ListBoxes>(&form_)) {
+      for (const auto& d : l->dims()) {
+        out.push_back(&d.lo);
+        out.push_back(&d.hi);
+      }
+    } else {
+      for (const auto& d : std::get<GridBoxes>(form_).dims()) {
+        out.push_back(&d.breaks);
+      }
+    }
+    return out;
+  }
+
+  // Call f with the form (const ListBoxes& or const GridBoxes&).
+  template <class F>
+  decltype(auto) visit(F&& f) const {
+    return std::visit(std::forward<F>(f), form_);
+  }
+
+  // Call f with a typed view (const ListBoxesOf<T>& or const GridBoxesOf<T>&),
+  // built once. Throws std::invalid_argument if the bounds do not hold T.
+  template <TimeType T, class F>
+  decltype(auto) visit_typed(F&& f) const {
+    return std::visit(
+      [&](const auto& b) -> decltype(auto) {
+        using B = std::remove_cvref_t<decltype(b)>;
+        if constexpr (std::same_as<B, ListBoxes>) {
+          const ListBoxesOf<T> typed(b);
+          return std::invoke(f, typed);
+        } else {
+          const GridBoxesOf<T> typed(b);
+          return std::invoke(f, typed);
+        }
+      },
+      form_);
+  }
+
+  // The boxes in list form, owning their bounds, e.g. for writing the
+  // `*_start` / `*_stop` output columns. Box ids are preserved.
+  template <TimeType T>
+  ListBounds<T> to_list() const {
+    ListBounds<T> out;
+    const std::size_t nd = n_dims();
+    const std::size_t nb = n_boxes();
+    out.time_scales = time_scales();
+    out.lo.assign(nd, std::vector<T>(nb));
+    out.hi.assign(nd, std::vector<T>(nb));
+    visit_typed<T>([&](const auto& b) {
+      for (std::size_t d = 0; d < nd; ++d) {
+        for (std::size_t box = 0; box < nb; ++box) {
+          out.lo[d][box] = b.lo(box, d);
+          out.hi[d][box] = b.hi(box, d);
+        }
+      }
+    });
+    return out;
+  }
+
+private:
+  std::variant<ListBoxes, GridBoxes> form_;
+};
+
+// ---------------------------------------------------------------------------
+// BoxSet assertions
+// ---------------------------------------------------------------------------
+
+namespace detail {
+
+inline void assert_finite_bounds(const df::Column& c, std::string_view what) {
+  c.visit([&](auto s) {
+    using V = typename decltype(s)::value_type;
+    if constexpr (std::floating_point<V>) {
+      for (std::size_t i = 0; i < s.size(); ++i) {
+        if (std::isnan(s[i]) || std::isinf(s[i])) {
+          std::ostringstream os;
+          os << what << " contains " << (std::isnan(s[i]) ? "NaN" : "an infinite value")
+             << " at index " << i << " (0-based); value: " << s[i];
+          throw_box_set_error(os.str());
+        }
+      }
+    }
+  });
+}
+
+} // namespace detail
+
+// Check that a BoxSet is proper. Optional: nothing calls it implicitly.
+//
+//   - all bounds or breaks of all dimensions have the same data type;
+//   - no missing (NaN, R's NA) or infinite values;
+//   - ListBoxes: lo < hi for every box and dimension;
+//   - GridBoxes: every breaks Column is strictly increasing.
+//
+// (Non-empty, unique time scale names, equal lengths, and at least two
+// breaks are already checked by the constructors.)
+//
+// Throws std::invalid_argument naming the dimension, the offending box or
+// index, and the values.
+inline void assert_box_set(const BoxSet& box_set) {
+  const auto cols = box_set.bound_columns();
+  const bool is_double = cols.front()->holds<double>();
+  box_set.visit([&](const auto& b) {
+    using B = std::remove_cvref_t<decltype(b)>;
+    for (std::size_t d = 0; d < b.n_dims(); ++d) {
+      const std::string dim = "dimension `" + b.time_scale(d) + "`";
+      auto check = [&](const df::Column& c, const std::string& what) {
+        if (c.holds<double>() != is_double) {
+          std::ostringstream os;
+          os << what << " holds " << (c.holds<double>() ? "double" : "int")
+             << " but the first bounds hold " << (is_double ? "double" : "int")
+             << "; all bounds must have the same data type";
+          detail::throw_box_set_error(os.str());
+        }
+        detail::assert_finite_bounds(c, what);
+      };
+      if constexpr (std::same_as<B, ListBoxes>) {
+        const auto& dd = b.dims()[d];
+        check(dd.lo, dim + " lo");
+        check(dd.hi, dim + " hi");
+        dd.lo.visit([&](auto lo) {
+          dd.hi.visit([&](auto hi) {
+            for (std::size_t box = 0; box < lo.size(); ++box) {
+              if (!(lo[box] < hi[box])) {
+                std::ostringstream os;
+                os << dim << ": box " << box << " (0-based) has lo (" << lo[box]
+                   << ") >= hi (" << hi[box] << ")";
+                detail::throw_box_set_error(os.str());
+              }
+            }
+          });
+        });
+      } else {
+        const auto& dd = b.dims()[d];
+        check(dd.breaks, dim + " breaks");
+        dd.breaks.visit([&](auto br) {
+          for (std::size_t i = 1; i < br.size(); ++i) {
+            if (!(br[i - 1] < br[i])) {
+              std::ostringstream os;
+              os << dim << ": breaks are not strictly increasing at index " << i
+                 << " (0-based): " << br[i] << " after " << br[i - 1];
+              detail::throw_box_set_error(os.str());
+            }
+          }
+        });
+      }
+    }
+  });
+}
+
+// Check that a BoxSet matches the records of a Lexis: every time scale of the
+// BoxSet is a time scale of the Lexis, with the same data type as the
+// BoxSet's bounds. Optional: nothing calls it implicitly.
+inline void assert_box_set_matches_lexis(const BoxSet& box_set, const Lexis& lx) {
+  const auto cols = box_set.bound_columns();
+  const bool box_double = cols.front()->holds<double>();
+  for (std::size_t d = 0; d < box_set.n_dims(); ++d) {
+    const std::string& name = box_set.time_scale(d);
+    if (!lx.has_time_scale(name)) {
+      std::ostringstream os;
+      os << "time scale `" << name << "` is not a time scale of the Lexis;"
+         << " its time scales:";
+      for (const auto& ts : lx.time_scale_names()) {
+        os << " `" << ts << "`";
+      }
+      detail::throw_box_set_error(os.str());
+    }
+    const bool lexis_double = lx.time_scale(name).holds<double>();
+    if (lexis_double != box_double) {
+      std::ostringstream os;
+      os << "the bounds hold " << (box_double ? "double" : "int")
+         << " but the Lexis time scale `" << name << "` holds "
+         << (lexis_double ? "double" : "int")
+         << "; they must have the same data type";
+      detail::throw_box_set_error(os.str());
+    }
+  }
 }
 
 } // namespace lexis
