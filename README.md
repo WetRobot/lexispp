@@ -25,10 +25,11 @@ A `Lexis` class comprises
   + The transition id is the row index in `transitions`. Counting every kind
     of transition (e.g. "healthy -> sick", "sick -> dead") is then one more
     output dimension of size `n_transitions`.
-- An optional `IndexColumn` for merging with `merge_df`. Maybe simply named
-  `merge_index_column`. Its values are in `[0, n_merge_strata)`, where
-  `n_merge_strata` is the number of strata of `merge_df`. Absent when there
-  is no `merge_df`.
+- An optional `IndexColumn` for merging with a `MergeTable` (R's
+  `merge_df`). Maybe simply named `merge_index_column`. Its values are in
+  `[0, n_merge_strata)`, where `n_merge_strata` is the number of strata of
+  the `MergeTable`. Absent when there is no `MergeTable` or it has no
+  strata.
 - An optional `IndexColumn` for aggregating by strata. Maybe simply named
   `aggregation_index_column`. Its values are in `[0, n_aggregation_strata)`,
   where `n_aggregation_strata` is e.g. the number of rows of `aggre_by`.
@@ -36,7 +37,7 @@ A `Lexis` class comprises
 - `n_merge_strata` and `n_aggregation_strata` are stored with the columns, so
   that the assertion below can check the ranges on its own.
 
-The two strata columns belong to a particular call (a particular `merge_df`
+The two strata columns belong to a particular call (a particular `MergeTable`
 and `aggre_by`), not to the records themselves. A `Lexis` object is therefore
 built per call; the R binding does this anyway.
 
@@ -98,7 +99,7 @@ in two places:
 
 - boxing: the boxes for which we compute summary statistics (built from
   `box_df` in R).
-- merging: the boxes of `merge_df` (see below).
+- merging: the boxes of a `MergeTable` (see below).
 
 ## Intervals
 
@@ -161,9 +162,10 @@ later without breaking callers.
     along the record's diagonal to the nearest next break in any dimension.
     O(d log k) to start and O(d) per cell crossed.
 - Locating a point: the box(es) containing a single point. Used for
-  `merge_df` (see below).
+  a `MergeTable` (see below).
   + `GridBoxes`: at most one box, O(d log k).
-  + `ListBoxes`: by scanning. For `merge_df` exactly one box must match.
+  + `ListBoxes`: by scanning. For a `MergeTable` exactly one box
+    of the record's stratum must match.
 
 ## Data types
 
@@ -192,32 +194,84 @@ dimension and at most 16 dimensions (`GridBoxes`).
   records: every time scale of the BoxSet is a time scale of the `Lexis` and
   has the same data type as the BoxSet's bounds.
 
-# merge_df
+# MergeTable
 
-A `merge_df` consists of
+A `MergeTable` holds the values to merge onto the records (R's `merge_df`).
+It consists of
 
-- an `IndexColumn` of stratum ids (e.g. sex),
-- a `BoxSet` over one or more time scales (e.g. `ts_age`, `ts_cal`), and
+- an optional `IndexColumn` of stratum ids (e.g. sex), with `n_strata`, the
+  number of strata;
+- an optional `BoxSet` over one or more time scales (e.g. `ts_age`,
+  `ts_cal`);
 - one or more `ValueColumn`s of values to merge (e.g. `h_exp`).
 
-Row `r` of the value columns belongs to stratum `stratum[r]` and to one box of
-the BoxSet:
+At least one of the stratum column and the BoxSet must be supplied. Absent
+strata mean a single stratum; an absent BoxSet means the values do not depend
+on time.
 
-- `ListBoxes`: box `r`. The BoxSet has one box per row, so strata may have
-  different boxes.
-- `GridBoxes`: the grid is shared by all strata. Rows are ordered by stratum
-  first and box id second, i.e. row `r` is box `r % n_boxes` of stratum
-  `r / n_boxes`. This is the common case, e.g. population mortality tables
-  with the same age x calendar year grid for every sex.
+Row `r` of the value columns belongs to stratum `stratum[r]` (or the single
+stratum) and to one box of the BoxSet (if any). Rows are sorted by stratum
+first and box id second.
 
-We will later write an optional run-time assertion that a `merge_df` is
-proper, e.g.
+- Strata only: one row per stratum. The values are constant in time within a
+  stratum.
+- BoxSet only, `ListBoxes`: row `r` is box `r`.
+- BoxSet only, `GridBoxes`: row `r` is cell `r`, so there is one row per cell.
+- Both, `ListBoxes`: row `r` is box `r` of stratum `stratum[r]`. The BoxSet
+  has one box per row, so strata may have different boxes.
+- Both, `GridBoxes`: the grid is shared by all strata, and row `r` is box
+  `r % n_boxes` of stratum `r / n_boxes`, i.e. `n_rows == n_strata * n_boxes`.
+  This is the common case, e.g. population mortality tables with the same
+  age x calendar year grid for every sex.
 
-- the BoxSet passes `assert_box_set`;
-- the stratum column passes `assert_index_column` (sorted);
-- all columns have the length implied by the BoxSet form;
-- `ListBoxes`: boxes of the same stratum do not overlap;
-- `GridBoxes`: every stratum has a row for every cell.
+## Structure
+
+As `Lexis`, `MergeTable` contains rather than inherits: a private
+`df::DataFrame` of the stratum column and the value columns (read-only), an
+optional `BoxSet`, and `n_strata`.
+
+Finding the row for a stratum `s` and a point `x` lives in the class:
+
+- `GridBoxes` (with or without strata): arithmetic, `s * n_boxes` plus the
+  cell located by binary search.
+- `ListBoxes` with strata, and strata only: the constructor builds a table of
+  where each stratum's rows begin (`n_strata + 1` offsets, computed once from
+  the sorted stratum column). A lookup scans only the rows of stratum `s`.
+  This is a small amount of owned data derived from the columns, not a copy
+  of them. Walking or locating within a row range needs `ListBoxesOf` to
+  accept a `df::RangeSubset`.
+
+The constructor does the cheap structural checks: at least one of the stratum
+column and the BoxSet, at least one value column, unique non-empty column
+names, equal column lengths, a stratum column of integers, `n_strata >= 1`,
+and the number of rows implied by the form (one per box for `ListBoxes`,
+`n_strata * n_boxes` for `GridBoxes`).
+
+## Assertions
+
+Optional run-time assertions, in the style of df.hpp:
+
+- `assert_merge_table(merge_table)`: the `MergeTable` is proper.
+  + The BoxSet, if any, passes `assert_box_set`.
+  + The value columns pass `assert_value_column` (no NaN or infinite values).
+  + The stratum column, if any, passes `assert_index_column` (sorted) and is
+    in `[0, n_strata)`.
+  + Strata only: at most one row per stratum.
+  + `ListBoxes`: boxes of the same stratum do not overlap.
+  + `GridBoxes` with strata: `stratum[r] == r / n_boxes`, i.e. every stratum
+    has a row for every cell.
+- `assert_lexis_and_merge_df(lexis, merge_table, subset)`: the `Lexis` and
+  the `MergeTable` fit together.
+  + Time scales (if the `MergeTable` has a BoxSet): every time scale of the
+    BoxSet is a time scale of the `Lexis` with the same data type
+    (`assert_box_set_matches_lexis`).
+  + Strata (if the `MergeTable` has a stratum column): the `Lexis` has a
+    `merge_index_column` and `n_merge_strata == n_strata`. Conversely, a
+    `MergeTable` without strata requires a `Lexis` without
+    `merge_index_column`.
+  + Strata: every merge stratum used by the records in `subset` has at least
+    one row in the `MergeTable`. This catches a missing stratum early with a
+    clear message; a missing box is still found only while merging.
 
 # Main function
 
@@ -238,36 +292,38 @@ proper, e.g.
   in the box `ts_fut=]2.0,3.0]`, then
   the record-box is
   `ts_fut = 2.0, ts_age = 52.5, ts_cal = 2003.1, lex.dur = 0.5`.
-  we find the corresponding row in the `merge_df` for this record-box if one
-  exists: we locate a point of the record-box in the BoxSet of `merge_df`,
-  within the record's stratum of `merge_df`. E.g. one row may be
+  we find the corresponding row in the `MergeTable` for this record-box: we
+  locate a point of the record-box in the BoxSet of the `MergeTable`, within
+  the record's stratum (see MergeTable). E.g. one row may be
   `sex = 1, ts_age = ]52, 53], ts_cal = ]2003, 2004], h_exp = 0.25`.
   we add the value `h_exp` for the current box-record which can be used in
   computations.
   + There should be a separate function which identifies connects a record-box
-    to a box in the BoxSet of `merge_df` based on the start, mid (default), or
+    to a box in the BoxSet of the `MergeTable` based on the start, mid (default), or
     end of the record-box. It is up to the user to have such a boxing BoxSet
     that a sufficient level of boxing is achieved for their purpose.
   + E.g. record-box
     `ts_fut = 2.0, ts_age = 52.5, ts_cal = 2003.1, lex.dur = 2.0`
-    would find its box in `merge_df` with `at="mid"` at
+    would find its box in the `MergeTable` with `at="mid"` at
     `ts_fut = 3.0, ts_age = 53.5, ts_cal = 2004.1`. The corresponding box in
-    the BoxSet of `merge_df` might be
+    the BoxSet of the `MergeTable` might be
     `ts_age = ]53.0, 54.0], ts_cal = ]2004.0, 2005.0]`.
   + With integer time scales, the midpoint of a record-box need not be an
     integer. How `at="mid"` rounds is still to be decided.
   + The stratifying columns of `merge_df` and the respective ones in `lexis`
-    have been turned into the IndexColumn of `merge_df` and the
+    have been turned into the stratum column of the `MergeTable` and the
     `merge_index_column` of `Lexis`. These are in general not the same as
     those we use for aggregation (`aggregation_index_column`).
-  + We will assume that `merge_df` is sorted on its stratum IndexColumn first
-    and its box ids second.
+  + The `MergeTable` is sorted on its stratum column first and its box ids
+    second (see MergeTable).
   + The `lexis` records need not be sorted: processing is record-by-record.
-    Sorting them by `merge_index_column` may speed up the `merge_df` lookups
+    Sorting them by `merge_index_column` may speed up the `MergeTable` lookups
     (better memory locality), but nothing assumes or checks it.
-  + Finding no match for a record in `merge_df` should raise an informative
-    error. The data of the guilty record (and also record-box) should be
-    printed.
+  + Finding no match for a record-box in the `MergeTable` raises an
+    informative error (`std::invalid_argument`) giving the record's row
+    index, its stratum, its time scale values and `lex.dur`, the record-box
+    (box id, `u_lo`, `u_hi`), and the point that was looked up. There is no
+    fallback (no NA, no skipping).
 
 - Computing: the desired computations are performed on the data available to the
   record-box. e.g. the number of expected events might be computed as
