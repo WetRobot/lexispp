@@ -230,22 +230,36 @@ As `Lexis`, `MergeTable` contains rather than inherits: a private
 `df::DataFrame` of the stratum column and the value columns (read-only), an
 optional `BoxSet`, and `n_strata`.
 
-Finding the row for a stratum `s` and a point `x` lives in the class:
+The constructor builds a table of where each stratum's rows begin
+(`n_strata + 1` offsets, computed once from the sorted stratum column;
+`{0, n_rows}` without strata): stratum `s` has the rows
+`[offsets[s], offsets[s + 1])`, available as `rows(s)`, a `df::RangeSubset`.
+This is a small amount of owned data derived from the columns, not a copy of
+them.
+
+Finding the row for a stratum `s` and a point `x` lives in the class.
+`visit_typed<T>(f)` calls `f` with a typed `MergeLookup`, built once, whose
+`locate(s, x)` gives the row or `std::nullopt` (`x` in the BoxSet's dimension
+order):
 
 - `GridBoxes` (with or without strata): arithmetic, `s * n_boxes` plus the
   cell located by binary search.
-- `ListBoxes` with strata, and strata only: the constructor builds a table of
-  where each stratum's rows begin (`n_strata + 1` offsets, computed once from
-  the sorted stratum column). A lookup scans only the rows of stratum `s`.
-  This is a small amount of owned data derived from the columns, not a copy
-  of them. Walking or locating within a row range needs `ListBoxesOf` to
-  accept a `df::RangeSubset`.
+- `ListBoxes`: scans only the rows of stratum `s` (`ListBoxesOf` walks and
+  locates within a `df::RangeSubset` of box ids).
+- Strata only: row `offsets[s]` if stratum `s` has a row.
 
-The constructor does the cheap structural checks: at least one of the stratum
-column and the BoxSet, at least one value column, unique non-empty column
-names, equal column lengths, a stratum column of integers, `n_strata >= 1`,
-and the number of rows implied by the form (one per box for `ListBoxes`,
-`n_strata * n_boxes` for `GridBoxes`).
+The constructor does the structural checks:
+
+- at least one of the stratum column and the BoxSet, at least one value
+  column, `n_strata >= 1` (exactly 1 without a stratum column);
+- unique non-empty column names and equal column lengths;
+- the stratum column holds integers, is sorted, and is in `[0, n_strata)`;
+- the number of rows fits the form: one per box for `ListBoxes`, one per cell
+  per stratum for `GridBoxes` (i.e. `stratum[r] == r / n_boxes`), and at most
+  one per stratum without a BoxSet.
+
+The stratum checks take one pass over the stratum column, which building the
+offsets needs anyway.
 
 ## Assertions
 
@@ -254,12 +268,8 @@ Optional run-time assertions, in the style of df.hpp:
 - `assert_merge_table(merge_table)`: the `MergeTable` is proper.
   + The BoxSet, if any, passes `assert_box_set`.
   + The value columns pass `assert_value_column` (no NaN or infinite values).
-  + The stratum column, if any, passes `assert_index_column` (sorted) and is
-    in `[0, n_strata)`.
-  + Strata only: at most one row per stratum.
-  + `ListBoxes`: boxes of the same stratum do not overlap.
-  + `GridBoxes` with strata: `stratum[r] == r / n_boxes`, i.e. every stratum
-    has a row for every cell.
+  + `ListBoxes`: boxes of the same stratum do not overlap. O(m^2) per stratum
+    of m boxes.
 - `assert_lexis_and_merge_df(lexis, merge_table, subset)`: the `Lexis` and
   the `MergeTable` fit together.
   + Time scales (if the `MergeTable` has a BoxSet): every time scale of the
