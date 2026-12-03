@@ -309,7 +309,10 @@ or none), the mapping of the BoxSets' time scales to the time scales of the
 
 The main function calls no assertions. It only does cheap checks: the
 time scale mapping, the output storage (see aggregating), and that every
-value column a statistic uses exists. The caller is expected to run the
+value column a statistic uses exists. It also checks what would otherwise
+read or write out of bounds: the subset is within the rows, and the
+aggregation and merge strata of the records it visits are in range. If it
+throws, the output may already be partially updated. The caller is expected to run the
 assertions first, as appropriate:
 
 - `assert_lexis(lexis, subset)`;
@@ -461,10 +464,10 @@ A first set of statistics (names to be finalised):
 | name        | value added per record-box                                   |
 |-------------|--------------------------------------------------------------|
 | `t`         | `u_hi - u_lo` (time at risk)                                 |
-| `t_[x]`     | `u_hi - u_lo` if `lex.Cst == s`                              |
+| `t_[x]`     | `u_hi - u_lo` if `lex.Cst == x`                              |
 | `n`         | 1 if the exit is in the box (`l_k < ts_k + lex.dur <= u_k` for every dimension `k`, see BoxSet: Interface), `lex.Cst != lex.Xst` |
-| `n_[x,y]`   | 1 if the exit is in the box (`l_k < ts_k + lex.dur <= u_k` for every dimension `k`, see BoxSet: Interface), `lex.Cst == a`, and `lex.Xst == b` |
-| `n_exp`     | `h * (u_hi - u_lo)`, where `h` is the merged value column named `h` (e.g. expected events with `h = h_exp`) |
+| `n_[x,y]`   | 1 if the exit is in the box (`l_k < ts_k + lex.dur <= u_k` for every dimension `k`, see BoxSet: Interface), `lex.Cst == x`, and `lex.Xst == y` |
+| `n_exp_[h]` | `h * (u_hi - u_lo)`, where `h` is the merged value column named `h`, e.g. `n_exp_[h_exp]` |
 
 Pohar Perme–weighted versions (weights 1 / S\*, using the accumulated H\*,
 see computing) follow the same pattern. Each statistic declares what it uses
@@ -474,6 +477,11 @@ needs it.
 
 - State-specific summary statistics are produced via the statistic's
   arguments (`t_[x]`, `n_[x,y]`).
+- The exit of a record is counted in every box of the boxing BoxSet
+  containing the exit point (`for_each_containing`), independently of the
+  walk, so the rule `l_k < ts_k + lex.dur <= u_k` is applied exactly.
+- The `MergeTable` is only consulted when a requested statistic needs a
+  merged value (e.g. `n_exp_[h]`); otherwise it is ignored.
 
 ### Output data types
 

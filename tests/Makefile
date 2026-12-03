@@ -1,7 +1,7 @@
 CXX ?= g++
 CXXFLAGS ?= -std=c++20 -Wall -Wextra -Wpedantic -Werror -g
 
-TESTS := test_lexis test_box_set test_merge_table
+TESTS := test_lexis test_box_set test_merge_table test_aggregate
 
 .PHONY: test clean
 test: $(TESTS)

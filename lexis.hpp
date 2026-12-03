@@ -11,10 +11,12 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -1620,6 +1622,552 @@ inline void assert_lexis_and_merge_df(
 
 inline void assert_lexis_and_merge_df(const Lexis& lx, const MergeTable& mt) {
   assert_lexis_and_merge_df(lx, mt, df::full_subset(lx.n_rows()));
+}
+
+// ---------------------------------------------------------------------------
+// Statistics
+// ---------------------------------------------------------------------------
+//
+// The output storage decides what is computed: the name of each output
+// column is the request. States are the integer codes of Lexis::states().
+//
+//   t            time:              u_hi - u_lo of every record-box
+//   t_[x]        time in state x:   u_hi - u_lo if lex.Cst == x
+//   n            transitions:       1 if the exit is in the box and
+//                                   lex.Cst != lex.Xst
+//   n_[x,y]      transitions x->y:  1 if the exit is in the box,
+//                                   lex.Cst == x, and lex.Xst == y
+//   n_exp_[h]    expected events:   h * (u_hi - u_lo), where h is the
+//                                   MergeTable value column named `h`
+//
+// The exit is in a box iff the exit point ts_k + lex.dur lies in ]l_k, u_k]
+// on every dimension k of the box.
+
+enum class StatisticKind {
+  time,
+  time_in_state,
+  transitions,
+  transitions_from_to,
+  expected,
+};
+
+struct Statistic {
+  StatisticKind kind = StatisticKind::time;
+  int x = 0;                 // t_[x]: the state; n_[x,y]: from
+  int y = 0;                 // n_[x,y]: to
+  std::string value_column = {};  // n_exp_[h]: the MergeTable value column
+};
+
+namespace detail {
+
+[[noreturn]] inline void throw_statistic_error(std::string_view name, const std::string& problem) {
+  std::ostringstream os;
+  os << "output column `" << name << "`: " << problem;
+  throw std::invalid_argument(os.str());
+}
+
+inline std::string_view trim(std::string_view s) {
+  while (!s.empty() && s.front() == ' ') {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() && s.back() == ' ') {
+    s.remove_suffix(1);
+  }
+  return s;
+}
+
+inline std::vector<std::string_view> split_args(std::string_view s) {
+  std::vector<std::string_view> out;
+  for (;;) {
+    const auto comma = s.find(',');
+    out.push_back(trim(s.substr(0, comma)));
+    if (comma == std::string_view::npos) {
+      return out;
+    }
+    s.remove_prefix(comma + 1);
+  }
+}
+
+inline int parse_state(std::string_view name, std::string_view token) {
+  int value = 0;
+  const auto* first = token.data();
+  const auto* last = token.data() + token.size();
+  const auto [ptr, ec] = std::from_chars(first, last, value);
+  if (token.empty() || ec != std::errc() || ptr != last) {
+    throw_statistic_error(
+      name, "`" + std::string(token) + "` is not an integer state code");
+  }
+  return value;
+}
+
+} // namespace detail
+
+// Parse an output column name into a Statistic. Throws std::invalid_argument
+// naming the column if the name is not one of the forms above. (Whether the
+// states and transitions exist is checked by the main function.)
+inline Statistic parse_statistic(std::string_view name) {
+  std::string_view base = name;
+  std::optional<std::vector<std::string_view>> args;
+  if (const auto open = name.find("_["); open != std::string_view::npos) {
+    if (name.back() != ']') {
+      detail::throw_statistic_error(name, "expected `]` at the end");
+    }
+    base = name.substr(0, open);
+    args = detail::split_args(name.substr(open + 2, name.size() - open - 3));
+  }
+  const auto n_args = args ? args->size() : 0;
+  auto require_args = [&](std::size_t n, const char* form) {
+    if (n_args != n) {
+      detail::throw_statistic_error(
+        name, std::string("expected the form ") + form);
+    }
+  };
+  if (base == "t") {
+    if (!args) {
+      return {StatisticKind::time};
+    }
+    require_args(1, "`t` or `t_[x]`");
+    return {StatisticKind::time_in_state, detail::parse_state(name, (*args)[0])};
+  }
+  if (base == "n") {
+    if (!args) {
+      return {StatisticKind::transitions};
+    }
+    require_args(2, "`n` or `n_[x,y]`");
+    return {StatisticKind::transitions_from_to,
+            detail::parse_state(name, (*args)[0]),
+            detail::parse_state(name, (*args)[1])};
+  }
+  if (base == "n_exp") {
+    require_args(1, "`n_exp_[h]`, h being a MergeTable value column");
+    if ((*args)[0].empty()) {
+      detail::throw_statistic_error(name, "the value column name is empty");
+    }
+    return {StatisticKind::expected, 0, 0, std::string((*args)[0])};
+  }
+  detail::throw_statistic_error(
+    name, "unknown statistic; expected one of `t`, `t_[x]`, `n`, `n_[x,y]`,"
+          " `n_exp_[h]`");
+}
+
+// ---------------------------------------------------------------------------
+// lexis_box_merge_compute_aggregate
+// ---------------------------------------------------------------------------
+//
+// Walk every record of the subset through the boxing BoxSet, merge values
+// from the MergeTable onto each record-box (if a statistic needs them), and
+// add the statistics to the output storage. See README.md: Main function.
+//
+// Output row r = aggregation_stratum * n_boxes + box. The output columns are
+// added to (+=), not overwritten; the caller initialises them (normally to
+// zero).
+//
+// No assertions are called; the caller runs assert_lexis, assert_box_set,
+// assert_box_set_matches_lexis, assert_merge_table, and
+// assert_lexis_and_merge_df first, as appropriate. Cheap checks that guard
+// memory safety are always done (subset bounds, strata in range, output
+// sizes).
+
+enum class MergeAt { mid, end };
+
+struct AggregateArgs {
+  const Lexis& lexis;
+  std::optional<df::Subset> subset = std::nullopt;  // default: all rows
+  const BoxSet& boxing;
+  const MergeTable* merge_table = nullptr;
+  MergeAt at = MergeAt::mid;
+  const df::DataFrame& output;
+};
+
+namespace detail {
+
+[[noreturn]] inline void throw_main_error(const std::string& message) {
+  throw std::invalid_argument("lexis_box_merge_compute_aggregate: " + message);
+}
+
+// A resolved output column.
+struct OutputSlot {
+  Statistic stat;
+  const df::Column* column = nullptr;
+  double* d = nullptr;  // exactly one of d and i is set
+  int* i = nullptr;
+  const double* h_double = nullptr;  // expected: the merged value column
+  const int* h_int = nullptr;
+};
+
+[[noreturn]] inline void throw_int_overflow(const OutputSlot& s, std::size_t row) {
+  std::ostringstream os;
+  os << "integer overflow in output column `" << s.column->name()
+     << "` at output row " << row << " (0-based); use a double column";
+  throw_main_error(os.str());
+}
+
+inline void add_int(const OutputSlot& s, std::size_t row, long long v) {
+  const long long sum = static_cast<long long>(s.i[row]) + v;
+  if (sum > std::numeric_limits<int>::max() || sum < std::numeric_limits<int>::min()) {
+    throw_int_overflow(s, row);
+  }
+  s.i[row] = static_cast<int>(sum);
+}
+
+// Typed views of the record columns used in the loop.
+template <TimeType T>
+struct RecordColumns {
+  std::vector<std::span<const T>> box_ts;    // per boxing dimension
+  std::vector<std::span<const T>> merge_ts;  // per MergeTable dimension
+  std::span<const T> dur;
+  std::span<const int> cst;
+  std::span<const int> xst;
+  std::span<const int> aggregation;  // empty: a single stratum
+  std::span<const int> merge_strata; // empty: a single stratum
+};
+
+template <TimeType T>
+std::span<const T> typed_time_scale(const Lexis& lx, std::string_view name, std::string_view user) {
+  if (!lx.has_time_scale(name)) {
+    std::ostringstream os;
+    os << "time scale `" << name << "` of the " << user
+       << " is not a time scale of the Lexis; its time scales:";
+    for (const auto& ts : lx.time_scale_names()) {
+      os << " `" << ts << "`";
+    }
+    throw_main_error(os.str());
+  }
+  const df::Column& c = lx.time_scale(name);
+  if (!c.holds<T>()) {
+    std::ostringstream os;
+    os << "time scale `" << name << "` holds " << element_type_name(c)
+       << " but lex.dur holds " << time_type_name<T>()
+       << "; they must have the same data type";
+    throw_main_error(os.str());
+  }
+  return std::get<std::span<const T>>(
+    c.visit([](auto s) -> std::variant<std::span<const double>, std::span<const int>> {
+      return std::span<const typename decltype(s)::value_type>(s);
+    }));
+}
+
+inline std::span<const int> int_span(const df::Column& c) {
+  return c.visit([](auto s) -> std::span<const int> {
+    if constexpr (std::same_as<typename decltype(s)::value_type, int>) {
+      return s;
+    } else {
+      return {};  // unreachable: the Lexis constructor requires int
+    }
+  });
+}
+
+template <TimeType T>
+[[noreturn]] void throw_no_merge_match(
+  const Lexis& lx, std::size_t row, std::size_t stratum, bool has_strata,
+  std::size_t box, T u_lo, T u_hi, const BoxSet& merge_boxes,
+  std::span<const T> point
+) {
+  std::ostringstream os;
+  os << "no row of the MergeTable matches the record at row index " << row
+     << " (0-based)";
+  if (has_strata) {
+    os << ", merge stratum " << stratum;
+  }
+  os << "; record:";
+  for (std::size_t k = 0; k < lx.n_time_scales(); ++k) {
+    os << " " << lx.time_scale(k).name() << " = "
+       << value_as_double(lx.time_scale(k), row) << ",";
+  }
+  os << " lex.dur = " << value_as_double(lx.lex_dur(), row)
+     << "; record-box: box " << box << ", u in ]" << u_lo << ", " << u_hi
+     << "]; looked up:";
+  for (std::size_t d = 0; d < point.size(); ++d) {
+    os << " " << merge_boxes.time_scale(d) << " = " << point[d]
+       << (d + 1 < point.size() ? "," : "");
+  }
+  throw_main_error(os.str());
+}
+
+// No MergeTable lookup is needed.
+struct NoMerge {};
+
+template <TimeType T, class Boxes, class Lookup>
+void aggregate_records(
+  const AggregateArgs& a,
+  const df::Subset& subset,
+  const RecordColumns<T>& rc,
+  const std::vector<OutputSlot>& slots,
+  bool need_exit,
+  const Boxes& boxes,
+  const Lookup& lookup
+) {
+  constexpr bool merging = !std::same_as<Lookup, NoMerge>;
+  const std::size_t n_boxes = boxes.n_boxes();
+  const std::size_t n_agg = a.lexis.n_aggregation_strata();
+  std::vector<T> entry(rc.box_ts.size());
+  std::vector<T> exit_point(rc.box_ts.size());
+  std::vector<T> point(rc.merge_ts.size());
+
+  auto add_time = [&](const OutputSlot& s, std::size_t r, T len) {
+    if (s.d) {
+      s.d[r] += static_cast<double>(len);
+    } else if constexpr (std::same_as<T, int>) {
+      add_int(s, r, len);
+    }
+  };
+  auto add_count = [&](const OutputSlot& s, std::size_t r) {
+    if (s.d) {
+      s.d[r] += 1.0;
+    } else {
+      add_int(s, r, 1);
+    }
+  };
+
+  for_each_row(subset, [&](std::size_t row) {
+    const T dur = rc.dur[row];
+    const int cst = rc.cst[row];
+    const int xst = rc.xst[row];
+    std::size_t agg = 0;
+    if (!rc.aggregation.empty()) {
+      const int k = rc.aggregation[row];
+      if (k < 0 || static_cast<std::size_t>(k) >= n_agg) {
+        std::ostringstream os;
+        os << "aggregation_index_column `"
+           << a.lexis.aggregation_index_column().name() << "` has value " << k
+           << " at row index " << row << " (0-based), outside [0, " << n_agg << ")";
+        throw_main_error(os.str());
+      }
+      agg = static_cast<std::size_t>(k);
+    }
+    std::size_t mstratum = 0;
+    if constexpr (merging) {
+      if (!rc.merge_strata.empty()) {
+        const int k = rc.merge_strata[row];
+        if (k < 0 || static_cast<std::size_t>(k) >= lookup.n_strata()) {
+          std::ostringstream os;
+          os << "merge_index_column `" << a.lexis.merge_index_column().name()
+             << "` has value " << k << " at row index " << row
+             << " (0-based), outside [0, " << lookup.n_strata() << ")";
+          throw_main_error(os.str());
+        }
+        mstratum = static_cast<std::size_t>(k);
+      }
+    }
+    for (std::size_t d = 0; d < entry.size(); ++d) {
+      entry[d] = rc.box_ts[d][row];
+      exit_point[d] = static_cast<T>(entry[d] + dur);
+    }
+    const std::size_t base = agg * n_boxes;
+
+    boxes.walk(std::span<const T>(entry), dur, [&](std::size_t box, T u_lo, T u_hi) {
+      const std::size_t r = base + box;
+      const T len = static_cast<T>(u_hi - u_lo);
+      [[maybe_unused]] std::size_t mrow = 0;
+      if constexpr (merging) {
+        T u_at = u_hi;
+        if (a.at == MergeAt::mid) {
+          if constexpr (std::same_as<T, int>) {
+            u_at = u_lo + (u_hi - u_lo + 1) / 2;  // round up: stays in ]u_lo, u_hi]
+          } else {
+            u_at = u_lo + (u_hi - u_lo) / 2;
+          }
+        }
+        for (std::size_t d = 0; d < point.size(); ++d) {
+          point[d] = static_cast<T>(rc.merge_ts[d][row] + u_at);
+        }
+        const auto found = lookup.locate(mstratum, std::span<const T>(point));
+        if (!found) {
+          throw_no_merge_match<T>(a.lexis, row, mstratum, !rc.merge_strata.empty(),
+                                  box, u_lo, u_hi, a.merge_table->box_set(),
+                                  std::span<const T>(point));
+        }
+        mrow = *found;
+      }
+      for (const auto& s : slots) {
+        switch (s.stat.kind) {
+          case StatisticKind::time:
+            add_time(s, r, len);
+            break;
+          case StatisticKind::time_in_state:
+            if (cst == s.stat.x) {
+              add_time(s, r, len);
+            }
+            break;
+          case StatisticKind::expected:
+            if constexpr (merging) {
+              const double h = s.h_double ? s.h_double[mrow]
+                                          : static_cast<double>(s.h_int[mrow]);
+              s.d[r] += h * static_cast<double>(len);
+            }
+            break;
+          default:
+            break;
+        }
+      }
+    });
+
+    // The exit is in every box containing the exit point.
+    if (need_exit && cst != xst) {
+      boxes.for_each_containing(std::span<const T>(exit_point), [&](std::size_t box) {
+        const std::size_t r = base + box;
+        for (const auto& s : slots) {
+          if (s.stat.kind == StatisticKind::transitions ||
+              (s.stat.kind == StatisticKind::transitions_from_to &&
+               cst == s.stat.x && xst == s.stat.y)) {
+            add_count(s, r);
+          }
+        }
+      });
+    }
+  });
+}
+
+template <TimeType T>
+void run_aggregate(const AggregateArgs& a) {
+  const Lexis& lx = a.lexis;
+  const df::Subset subset = a.subset ? *a.subset : df::full_subset(lx.n_rows());
+  try {
+    df::assert_subset(subset, lx.n_rows(), "subset");
+  } catch (const std::invalid_argument& e) {
+    throw_main_error(e.what());
+  }
+
+  RecordColumns<T> rc;
+  for (std::size_t d = 0; d < a.boxing.n_dims(); ++d) {
+    rc.box_ts.push_back(typed_time_scale<T>(lx, a.boxing.time_scale(d), "boxing BoxSet"));
+  }
+  rc.dur = std::get<std::span<const T>>(
+    lx.lex_dur().visit([](auto s) -> std::variant<std::span<const double>, std::span<const int>> {
+      return std::span<const typename decltype(s)::value_type>(s);
+    }));
+  rc.cst = int_span(lx.lex_Cst());
+  rc.xst = int_span(lx.lex_Xst());
+  if (lx.has_aggregation_index_column()) {
+    rc.aggregation = int_span(lx.aggregation_index_column());
+  }
+
+  // Resolve the output columns.
+  const std::size_t n_out_rows = lx.n_aggregation_strata() * a.boxing.n_boxes();
+  const StateSet states(int_values(lx.states()));
+  const auto from = int_values(lx.transitions_from());
+  const auto to = int_values(lx.transitions_to());
+  std::vector<OutputSlot> slots;
+  bool need_merge = false;
+  bool need_exit = false;
+  for (const df::Column& c : a.output.columns()) {
+    OutputSlot s;
+    s.stat = parse_statistic(c.name());
+    s.column = &c;
+    const std::string col = "output column `" + c.name() + "`";
+    if (!c.is_writable()) {
+      throw_main_error(col + " is not writable");
+    }
+    if (c.size() != n_out_rows) {
+      std::ostringstream os;
+      os << col << " has " << c.size() << " rows; expected "
+         << lx.n_aggregation_strata() << " aggregation strata x "
+         << a.boxing.n_boxes() << " boxes = " << n_out_rows;
+      throw_main_error(os.str());
+    }
+    c.visit_writable([&](auto w) {
+      if constexpr (std::same_as<typename decltype(w)::value_type, double>) {
+        s.d = w.data();
+      } else {
+        s.i = w.data();
+      }
+    });
+    switch (s.stat.kind) {
+      case StatisticKind::time_in_state:
+        if (!states.contains(s.stat.x)) {
+          std::ostringstream os;
+          os << col << ": state " << s.stat.x << " is not in `states`";
+          throw_main_error(os.str());
+        }
+        [[fallthrough]];
+      case StatisticKind::time:
+        if (s.i && !std::same_as<T, int>) {
+          throw_main_error(col + " holds int, but time is double; use a double column");
+        }
+        break;
+      case StatisticKind::transitions_from_to: {
+        bool allowed = false;
+        for (std::size_t k = 0; k < from.size(); ++k) {
+          allowed = allowed || (from[k] == s.stat.x && to[k] == s.stat.y);
+        }
+        if (!allowed) {
+          std::ostringstream os;
+          os << col << ": transition " << s.stat.x << " -> " << s.stat.y
+             << " is not in `transitions`";
+          throw_main_error(os.str());
+        }
+        need_exit = true;
+        break;
+      }
+      case StatisticKind::transitions:
+        need_exit = true;
+        break;
+      case StatisticKind::expected: {
+        if (s.i) {
+          throw_main_error(col + " holds int; expected events need a double column");
+        }
+        if (!a.merge_table) {
+          throw_main_error(col + " needs a MergeTable, but none was given");
+        }
+        const df::Column* h = nullptr;
+        try {
+          h = &a.merge_table->value_column(s.stat.value_column);
+        } catch (const std::invalid_argument& e) {
+          throw_main_error(col + ": " + e.what());
+        }
+        h->visit([&](auto v) {
+          if constexpr (std::same_as<typename decltype(v)::value_type, double>) {
+            s.h_double = v.data();
+          } else {
+            s.h_int = v.data();
+          }
+        });
+        need_merge = true;
+        break;
+      }
+    }
+    slots.push_back(std::move(s));
+  }
+
+  if (!need_merge) {
+    a.boxing.visit_typed<T>([&](const auto& boxes) {
+      aggregate_records<T>(a, subset, rc, slots, need_exit, boxes, NoMerge{});
+    });
+    return;
+  }
+
+  const MergeTable& mt = *a.merge_table;
+  if (mt.has_box_set()) {
+    for (std::size_t d = 0; d < mt.box_set().n_dims(); ++d) {
+      rc.merge_ts.push_back(
+        typed_time_scale<T>(lx, mt.box_set().time_scale(d), "MergeTable's BoxSet"));
+    }
+  }
+  if (mt.has_stratum_column()) {
+    if (!lx.has_merge_index_column()) {
+      throw_main_error(
+        "the MergeTable has a stratum column but the Lexis has no merge_index_column");
+    }
+    rc.merge_strata = int_span(lx.merge_index_column());
+  }
+  a.boxing.visit_typed<T>([&](const auto& boxes) {
+    mt.visit_typed<T>([&](const auto& lookup) {
+      aggregate_records<T>(a, subset, rc, slots, need_exit, boxes, lookup);
+    });
+  });
+}
+
+} // namespace detail
+
+// See the comment above AggregateArgs and README.md: Main function. Throws
+// std::invalid_argument with an informative message on bad input. On a
+// throw, the output may be partially updated.
+inline void lexis_box_merge_compute_aggregate(const AggregateArgs& args) {
+  if (args.lexis.lex_dur().holds<double>()) {
+    detail::run_aggregate<double>(args);
+  } else {
+    detail::run_aggregate<int>(args);
+  }
 }
 
 } // namespace lexis
