@@ -22,9 +22,9 @@ A `Lexis` class comprises
   + A record with `lex.Cst != lex.Xst` makes the transition
     `(lex.Cst, lex.Xst)`, which must be in `transitions`. A record with
     `lex.Cst == lex.Xst` makes no transition.
-  + The transition id is the row index in `transitions`. Counting every kind
-    of transition (e.g. "healthy -> sick", "sick -> dead") is then one more
-    output dimension of size `n_transitions`.
+  + The transition id is the row index in `transitions`. Counts of a kind of
+    transition (e.g. "healthy -> sick", "sick -> dead") are requested by
+    output column, e.g. `n_[0,1]` (see Main function: Aggregating).
 - An optional `IndexColumn` for merging with a `MergeTable` (R's
   `merge_df`). Maybe simply named `merge_index_column`. Its values are in
   `[0, n_merge_strata)`, where `n_merge_strata` is the number of strata of
@@ -149,8 +149,7 @@ later without breaking callers.
 - Walking a record: given a record's entry point (one value per BoxSet
   dimension) and `lex.dur`, enumerate the pieces `(box_id, u_lo, u_hi)` of
   the record which fall in each box, where `u` is time since the record's
-  entry. A piece covers `u` in `]u_lo, u_hi]`; the record's exit (e.g. an
-  event) is in that box exactly when `u_hi == lex.dur`.
+  entry. A piece covers `u` in `]u_lo, u_hi]`.
   + Both forms compute `u_lo = max(0, max_d(lo_d - entry_d))` and
     `u_hi = min(lex.dur, min_d(hi_d - entry_d))` with the same expressions,
     so a `GridBoxes` and its `to_list()` give identical pieces, also in
@@ -161,6 +160,13 @@ later without breaking callers.
   + `GridBoxes`: find the first cell by binary search per dimension, then step
     along the record's diagonal to the nearest next break in any dimension.
     O(d log k) to start and O(d) per cell crossed.
+- The record's exit (e.g. an event) is in a box iff the exit point lies in
+  the box: `t_k = ts_k + lex.dur` satisfies `l_k < t_k <= u_k` for every
+  dimension `k` of the box, where `l_k` and `u_k` are the box's lower and
+  upper bounds on time scale `k`. The test is done on the time scales
+  themselves, not in `u`. (In exact arithmetic, for a piece given by the
+  walk, it reduces to `u_hi == lex.dur`, a special case; in floating point
+  `hi_k - entry_k` is rounded, so that shortcut is not used.)
 - Locating a point: the box(es) containing a single point. Used for
   a `MergeTable` (see below).
   + `GridBoxes`: at most one box, O(d log k).
@@ -285,92 +291,202 @@ Optional run-time assertions, in the style of df.hpp:
 
 # Main function
 
-- boxing: E.g. if we supply
-  `box_df = data.frame(ts_fut_start = 0:4, ts_fut_stop = 1:5)`,
-  the binding turns it into a BoxSet (`ListBoxes` over `ts_fut`), and we
-  compute summary statistics for each box of the BoxSet, here the intervals
-  ]0, 1], ]1, 2], ..., ]4, 5].
-  + I used here fractional years as an example but the idea is to have a more
-    general programme, so that the data may be e.g. integers of months, integers
-    of days, or whatever else the user decides.
-  + Each record is walked through the BoxSet (see BoxSet: Interface). Each
-    piece `(box_id, u_lo, u_hi)` is a record-box.
+`lexis_box_merge_compute_aggregate(args)` takes an `Args` struct, as `Lexis`
+and `MergeTable` do:
 
-- merging: when we have a record in a specific box of the boxing BoxSet, say
-  the observation
-  `ts_fut = 0.0, ts_age = 50.5, ts_cal = 2001.1, lex.dur = 2.5`,
-  in the box `ts_fut=]2.0,3.0]`, then
-  the record-box is
-  `ts_fut = 2.0, ts_age = 52.5, ts_cal = 2003.1, lex.dur = 0.5`.
-  we find the corresponding row in the `MergeTable` for this record-box: we
-  locate a point of the record-box in the BoxSet of the `MergeTable`, within
-  the record's stratum (see MergeTable). E.g. one row may be
-  `sex = 1, ts_age = ]52, 53], ts_cal = ]2003, 2004], h_exp = 0.25`.
-  we add the value `h_exp` for the current box-record which can be used in
-  computations.
-  + There should be a separate function which identifies connects a record-box
-    to a box in the BoxSet of the `MergeTable` based on the start, mid (default), or
-    end of the record-box. It is up to the user to have such a boxing BoxSet
-    that a sufficient level of boxing is achieved for their purpose.
-  + E.g. record-box
-    `ts_fut = 2.0, ts_age = 52.5, ts_cal = 2003.1, lex.dur = 2.0`
-    would find its box in the `MergeTable` with `at="mid"` at
-    `ts_fut = 3.0, ts_age = 53.5, ts_cal = 2004.1`. The corresponding box in
-    the BoxSet of the `MergeTable` might be
-    `ts_age = ]53.0, 54.0], ts_cal = ]2004.0, 2005.0]`.
-  + With integer time scales, the midpoint of a record-box need not be an
-    integer. How `at="mid"` rounds is still to be decided.
-  + The stratifying columns of `merge_df` and the respective ones in `lexis`
-    have been turned into the stratum column of the `MergeTable` and the
-    `merge_index_column` of `Lexis`. These are in general not the same as
-    those we use for aggregation (`aggregation_index_column`).
-  + The `MergeTable` is sorted on its stratum column first and its box ids
-    second (see MergeTable).
-  + The `lexis` records need not be sorted: processing is record-by-record.
-    Sorting them by `merge_index_column` may speed up the `MergeTable` lookups
-    (better memory locality), but nothing assumes or checks it.
-  + Finding no match for a record-box in the `MergeTable` raises an
-    informative error (`std::invalid_argument`) giving the record's row
-    index, its stratum, its time scale values and `lex.dur`, the record-box
-    (box id, `u_lo`, `u_hi`), and the point that was looked up. There is no
-    fallback (no NA, no skipping).
+- the `Lexis` and a `df::Subset` of its rows (default: all rows);
+- the boxing `BoxSet`;
+- optionally, a `MergeTable` and `at` (`"mid"` or `"end"`, see merging);
+- the requested statistics and their output storage (see aggregating).
 
-- Computing: the desired computations are performed on the data available to the
-  record-box. e.g. the number of expected events might be computed as
-  `n_events_exp = h_exp * lex.dur`.
-  + Some of these computations depend on the result from the box. e.g.
-    when computing Pohar Perme weights we must compute the person-specific
-    expected survival
-    S*(t) = exp(-H*(t)) which depends on the previous value of H*(t):
-    H*(t_i) = H*(t_{i-1}) + \delta_i * h*(t_i).
-  + There are quantities which should be accumulated from the start of
-    follow-up. The user must have such a `lexis` dataset and boxing BoxSet
-    which makes this possible.
-  + We do not make use of `lex.id` anywhere. We do not accumulate anything
-    separately by `lex.id`, but always record-by-record.
+Everything that varies between calls is resolved once, before the loop over
+the records: the time type `T` (`double` or `int`), the form of the boxing
+BoxSet (list or grid), the form of the `MergeTable` (list, grid, strata only,
+or none), the mapping of the BoxSets' time scales to the time scales of the
+`Lexis` (by name), and the statistics.
 
-- aggregating: we compute summary statistics for the current stratum and
-  box of the boxing BoxSet. e.g. if `aggre_by = data.frame(sex = 0:1)` and
-  `box_df = data.frame(ts_fut_start = 0:4, ts_fut_stop = 1:5)`,
-  we compute summary statistics for
-  `sex = 0, ts_fut = ]0, 1]` and so on.
-  we assume these are all summable, so we can loop over the record-boxes
-  and add the individual results from those.
-  therefore in the end this function will produce a table with the columns
-  from `aggre_by` and the boxing BoxSet (its bounds, e.g. via `to_list()` for
-  `GridBoxes`) and the computed summary statistics such as
-  `n_events_exp`. Output rows are indexed by (aggregation stratum, box id).
-  + We write a small "registry" of pre-specified statistics as per the comment:
+## Validation
 
-**Claude: Agreed on pre-specified statistics. A small "registry" works well: each statistic declares which inputs it needs (h_exp, H\*, …) and supplies an `accumulate(piece, out)` function. Resolve the requested names once, before the loop, into a vector of enum ids or function pointers. That way the hot loop does no string lookup, and you only compute H\* when some requested statistic needs it.**
+The main function calls no assertions. It only does cheap checks: the
+time scale mapping, the output storage (see aggregating), and that every
+value column a statistic uses exists. The caller is expected to run the
+assertions first, as appropriate:
 
-  + The output storage is an input argument of the main function. We only fill
-    it.
-  + Producing state-specific summary statistics is a matter of constructing
-    the `aggregation_index_column` using also `lex.Cst`. E.g. the amount of
-    time spent in each state.
-  + Producing the number of every kind of transition, e.g.
-    "healthy -> sick", "sick -> dead", uses the transition ids of
-    `transitions` (see Lexis): transition counts get one more output
-    dimension of size `n_transitions`, indexed by (aggregation stratum,
-    box id, transition id).
+- `assert_lexis(lexis, subset)`;
+- `assert_box_set(boxing)` and `assert_box_set_matches_lexis(boxing, lexis)`;
+- `assert_merge_table(merge_table)` and
+  `assert_lexis_and_merge_df(lexis, merge_table, subset)`.
+
+## Boxing
+
+E.g. if we supply
+`box_df = data.frame(ts_fut_start = 0:4, ts_fut_stop = 1:5)`,
+the binding turns it into a BoxSet (`ListBoxes` over `ts_fut`), and we
+compute summary statistics for each box of the BoxSet, here the intervals
+]0, 1], ]1, 2], ..., ]4, 5].
+
+- I used here fractional years as an example but the idea is to have a more
+  general programme, so that the data may be e.g. integers of months, integers
+  of days, or whatever else the user decides.
+- Each record is walked through the BoxSet (see BoxSet: Interface). Each
+  piece `(box_id, u_lo, u_hi)` is a record-box.
+- The parts of a record outside every box of the boxing BoxSet are dropped
+  silently: we only summarise what falls in the boxes. (Unlike merging, where
+  finding no match is an error.)
+
+## Merging
+
+When we have a record in a specific box of the boxing BoxSet, say the
+observation
+`ts_fut = 0.0, ts_age = 50.5, ts_cal = 2001.1, lex.dur = 2.5`,
+in the box `ts_fut = ]2.0, 3.0]`, then the record-box is
+`ts_fut = 2.0, ts_age = 52.5, ts_cal = 2003.1, lex.dur = 0.5`.
+We find the corresponding row in the `MergeTable` for this record-box: we
+locate a point of the record-box in the BoxSet of the `MergeTable`, within
+the record's stratum (see MergeTable). E.g. one row may be
+`sex = 1, ts_age = ]52, 53], ts_cal = ]2003, 2004], h_exp = 0.25`.
+We add the value `h_exp` for the current record-box, which can be used in
+computations.
+
+- The point is taken at `u_at` within the record-box `]u_lo, u_hi]`, on every
+  dimension `d` of the `MergeTable`'s BoxSet: `ts_d[row] + u_at`.
+  + `at = "mid"` (default): `u_at = (u_lo + u_hi) / 2`. With integer time
+    scales we round up: `u_at = u_lo + (u_hi - u_lo + 1) / 2`, which always
+    lies in `]u_lo, u_hi]` (rounding down could give `u_lo`, which belongs to
+    the previous interval). E.g. `]0, 1]` gives 1, `]0, 2]` gives 1.
+  + `at = "end"`: `u_at = u_hi`.
+  + There is no `at = "start"`: since intervals are `]lo, hi]`, the start
+    `u_lo` belongs to the previous interval, e.g. a record-box starting at
+    age 52.0 would find the box `]51, 52]`.
+- E.g. record-box
+  `ts_fut = 2.0, ts_age = 52.5, ts_cal = 2003.1, lex.dur = 2.0`
+  would find its box in the `MergeTable` with `at = "mid"` at
+  `ts_fut = 3.0, ts_age = 53.5, ts_cal = 2004.1`. The corresponding box in
+  the BoxSet of the `MergeTable` might be
+  `ts_age = ]53.0, 54.0], ts_cal = ]2004.0, 2005.0]`.
+- One point per record-box: it is up to the user to have such a boxing
+  BoxSet that a sufficient level of boxing is achieved for their purpose.
+  (Later, maybe: an exact mode which splits each record-box further by the
+  boxes of the `MergeTable`, using the same walk as boxing.)
+- The time scales of the `MergeTable`'s BoxSet can be any time scales of the
+  `Lexis`; they need not be dimensions of the boxing BoxSet. E.g. we may box
+  by `ts_fut` and merge by `ts_age` x `ts_cal`. If the user also wants to box
+  by the `MergeTable`'s time scales, they have to make them dimensions of the
+  boxing BoxSet intentionally.
+- The stratifying columns of `merge_df` and the respective ones in `lexis`
+  have been turned into the stratum column of the `MergeTable` and the
+  `merge_index_column` of `Lexis`. These are in general not the same as
+  those we use for aggregation (`aggregation_index_column`).
+- The `MergeTable` is sorted on its stratum column first and its box ids
+  second (see MergeTable).
+- The `lexis` records need not be sorted: processing is record-by-record.
+  Sorting them by `merge_index_column` may speed up the `MergeTable` lookups
+  (better memory locality), but nothing assumes or checks it.
+- Finding no match for a record-box in the `MergeTable` raises an
+  informative error (`std::invalid_argument`) giving the record's row
+  index, its stratum, its time scale values and `lex.dur`, the record-box
+  (box id, `u_lo`, `u_hi`), and the point that was looked up. There is no
+  fallback (no NA, no skipping).
+
+## Computing
+
+The desired computations are performed on the data available to the
+record-box, e.g. the number of expected events might be computed as
+`n_events_exp = h_exp * lex.dur`.
+
+- Some of these computations depend on the result from the previous
+  record-box, e.g. when computing Pohar Perme weights we must compute the
+  person-specific expected survival S\*(t) = exp(-H\*(t)), which depends on
+  the previous value of H\*(t): H\*(t_i) = H\*(t_{i-1}) + \delta_i * h\*(t_i).
+- Accumulation is over the record-boxes of one record, in the order in which
+  the walk gives them, starting from H\* = 0 at the record's entry.
+  + `GridBoxes`: the walk gives the record-boxes in time order.
+  + `ListBoxes`: the walk gives them in box id order. Accumulation is correct
+    when the boxes are in the right order: sorted by the other dimensions
+    first and the time scale we accumulate over last, e.g. by `ts_age` and
+    then `ts_fut`. The other dimensions are thus "stratifying", and the last
+    dimension is the one we accumulate over, if any accumulating is
+    performed. Overlapping boxes make the accumulation meaningless; it is up
+    to the user to supply suitable boxes.
+- Accumulation starts at the record's entry, not at the start of follow-up.
+  E.g. a record with `ts_fut = 2.1, lex.dur = 1.3` gives
+  H\*(t | t >= 2.1), i.e. a conditional quantity. This is intended: we do not
+  attempt to integrate from `ts_fut = 0` to 2.1. The user has to make sure
+  their dataset is as intended for their purpose (e.g. one record per person
+  starting at `ts_fut = 0` for unconditional quantities).
+- We do not make use of `lex.id` anywhere. We do not accumulate anything
+  separately by `lex.id`, but always record-by-record.
+
+## Aggregating
+
+We compute summary statistics for the current stratum and box of the boxing
+BoxSet. E.g. if `aggre_by = data.frame(sex = 0:1)` and
+`box_df = data.frame(ts_fut_start = 0:4, ts_fut_stop = 1:5)`, we compute
+summary statistics for `sex = 0, ts_fut = ]0, 1]` and so on. We assume these
+are all summable, so we loop over the record-boxes and add the individual
+results. In the end the R function produces a table with the columns from
+`aggre_by` and the boxing BoxSet (its bounds, e.g. via `to_list()` for
+`GridBoxes`) and the computed summary statistics such as `n_events_exp`.
+
+### Output storage
+
+- The output storage is an input argument of the main function: a
+  `df::DataFrame` of writable columns, one per statistic. We only add to it.
+- Output row `r = stratum * n_boxes + box` for aggregation stratum `stratum`
+  and box `box` of the boxing BoxSet, i.e. `n_aggregation_strata * n_boxes`
+  rows (the same layout as a `MergeTable` with `GridBoxes`).
+- We add to the storage (`+=`) rather than overwrite it; the caller
+  initialises it, normally to zeros. Then the records may be processed in
+  chunks (e.g. subsets, or threads with separate storage) and the results
+  summed.
+- The main function checks that every output column is writable and has
+  `n_aggregation_strata * n_boxes` rows.
+
+### Statistics are requested by column name
+
+The output storage decides what we compute: the name of each output column
+is the request. E.g. the columns `t_[0]` and `n_[0,1]` request the time spent
+in state 0 and the number of transitions from state 0 to state 1. The names
+are parsed once, before the loop, into a vector of statistic ids with their
+arguments, so the hot loop does no string handling. An unknown name, or one
+whose arguments are not valid (a state not in `states`, a transition not in
+`transitions`), is an error naming the column.
+
+States are the integer codes of `states`. The R binding may let the user
+write state labels and translate them into codes (e.g. `n_[healthy,dead]`
+into `n_[0,1]`).
+
+A first set of statistics (names to be finalised):
+
+| name        | value added per record-box                                   |
+|-------------|--------------------------------------------------------------|
+| `t`         | `u_hi - u_lo` (time at risk)                                 |
+| `t_[x]`     | `u_hi - u_lo` if `lex.Cst == s`                              |
+| `n`         | 1 if the exit is in the box (`l_k < ts_k + lex.dur <= u_k` for every dimension `k`, see BoxSet: Interface), `lex.Cst != lex.Xst` |
+| `n_[x,y]`   | 1 if the exit is in the box (`l_k < ts_k + lex.dur <= u_k` for every dimension `k`, see BoxSet: Interface), `lex.Cst == a`, and `lex.Xst == b` |
+| `n_exp`     | `h * (u_hi - u_lo)`, where `h` is the merged value column named `h` (e.g. expected events with `h = h_exp`) |
+
+Pohar Perme–weighted versions (weights 1 / S\*, using the accumulated H\*,
+see computing) follow the same pattern. Each statistic declares what it uses
+(`.uses`): the value columns of the `MergeTable` (e.g. `h_exp`) and whether it
+needs the accumulated H\*. H\* is only computed when some requested statistic
+needs it.
+
+- State-specific summary statistics are produced via the statistic's
+  arguments (`t_[x]`, `n_[x,y]`).
+
+### Output data types
+
+Output columns may be `double` or `int`. A column may be `int` only when the
+statistic is an exact integer for the inputs:
+
+- transition counts `n_[x,y]`: always;
+- time `t`, `t_[x]`: when the time scales are `int` (e.g. days);
+- anything weighted or multiplied by a merged value: never (`double` only).
+
+Otherwise the main function throws, naming the column. This is cheap: each
+output column is dispatched on its type once, before the loop (`visit` on
+the Column), like everything else. With `int` output, the additions are
+checked for overflow (R's integers are 32-bit; e.g. person-days over all
+records may exceed 2^31 - 1), and an overflow is an error naming the column
+and the output row.

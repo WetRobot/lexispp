@@ -551,8 +551,10 @@ inline void assert_lexis(const Lexis& lx) {
 // u, the time since entry, the record covers u in ]0, dur], and its point on
 // dimension d is entry[d] + u. walk(entry, dur, f) calls f(box, u_lo, u_hi)
 // for every box the record passes through with positive length: the piece
-// covers u in ]u_lo, u_hi]. The record's exit (e.g. an event) is in that box
-// exactly when u_hi == dur.
+// covers u in ]u_lo, u_hi]. The record's exit (e.g. an event) is in a box iff
+// the exit point entry[k] + dur lies in ]lo_k, hi_k] on every dimension k;
+// test it on the time scales, not via u_hi == dur (equivalent in exact
+// arithmetic, but hi_k - entry[k] is rounded in floating point).
 //
 // Both forms compute u_lo = max(0, max_d(lo_d - entry[d])) and
 // u_hi = min(dur, min_d(hi_d - entry[d])) with the same expressions, so a
