@@ -52,8 +52,11 @@ namespace lexis {
 //
 // Lexis contains a df::DataFrame rather than inheriting from it, so that the
 // column roles cannot be lost or bypassed (e.g. via DataFrame::add or
-// DataFrame::select). All columns are stored read-only. Non-owning, like
-// df::Column: the data must outlive the Lexis.
+// DataFrame::select). Non-owning, like df::Column: the data must outlive
+// the Lexis. The record columns (time scales, lex.dur, lex.Cst, lex.Xst, and
+// the strata columns) keep the writability they were given: only lexis_crop
+// writes to them, and it requires writable time scales, lex.dur, and
+// lex.Xst. states and transitions are stored read-only.
 //
 // The constructor does only cheap, structural checks. The data checks (types
 // match, no NaN, lex.dur >= 0, codes in states, ...) are done by the optional
@@ -128,7 +131,7 @@ public:
     // lengths. Record the position of each role.
     std::vector<df::Column> cols;
     for (const auto& ts : args.time_scales) {
-      cols.push_back(ts.as_const());
+      cols.push_back(ts);
     }
     n_time_scales_ = cols.size();
     i_dur_ = push(cols, args.lex_dur);
@@ -147,7 +150,7 @@ public:
     }
   }
 
-  // All row-aligned columns, read-only. E.g. frame().view(subset).
+  // All row-aligned columns. E.g. frame().view(subset).
   const df::DataFrame& frame() const noexcept { return frame_; }
 
   std::size_t n_rows() const noexcept { return frame_.n_rows(); }
@@ -241,7 +244,7 @@ private:
   std::size_t n_aggregation_strata_ = 1;
 
   static std::size_t push(std::vector<df::Column>& cols, const df::Column& c) {
-    cols.push_back(c.as_const());
+    cols.push_back(c);
     return cols.size() - 1;
   }
 
@@ -1625,6 +1628,111 @@ inline void assert_lexis_and_merge_df(const Lexis& lx, const MergeTable& mt) {
 }
 
 // ---------------------------------------------------------------------------
+// Boxing records
+// ---------------------------------------------------------------------------
+//
+// Shared by lexis_box_merge_compute_aggregate and lexis_crop. A record of a
+// Lexis enters at its time scale values and lasts lex.dur. Boxing it in a
+// BoxSet gives
+//   - its record-boxes: a piece ]u_lo, u_hi] (u = time since entry) for every
+//     box it passes through with positive length (the BoxSet walk), and
+//   - the boxes containing its exit point: ts_k + lex.dur in ]l_k, u_k] on
+//     every dimension k of the box. This exit rule is applied on the time
+//     scales directly, not derived from the pieces (see BoxSet).
+
+namespace detail {
+
+[[noreturn]] inline void throw_function_error(std::string_view function, const std::string& message) {
+  throw std::invalid_argument(std::string(function) + ": " + message);
+}
+
+// A Column holding T as std::span<const T>. The caller has checked the type.
+template <TimeType T>
+std::span<const T> const_span_of(const df::Column& c) {
+  return c.visit([](auto s) -> std::span<const T> {
+    if constexpr (std::same_as<typename decltype(s)::value_type, T>) {
+      return s;
+    } else {
+      return {};
+    }
+  });
+}
+
+// The time scale `name` of the Lexis as std::span<const T>. Throws
+// std::invalid_argument, prefixed by `function`, if the Lexis has no such
+// time scale (`user` names what refers to it) or it does not hold T.
+template <TimeType T>
+std::span<const T> typed_time_scale(
+  const Lexis& lx, std::string_view name, std::string_view user, std::string_view function
+) {
+  if (!lx.has_time_scale(name)) {
+    std::ostringstream os;
+    os << "time scale `" << name << "` of the " << user
+       << " is not a time scale of the Lexis; its time scales:";
+    for (const auto& ts : lx.time_scale_names()) {
+      os << " `" << ts << "`";
+    }
+    throw_function_error(function, os.str());
+  }
+  const df::Column& c = lx.time_scale(name);
+  if (!c.holds<T>()) {
+    std::ostringstream os;
+    os << "time scale `" << name << "` holds " << element_type_name(c)
+       << " but lex.dur holds " << time_type_name<T>()
+       << "; they must have the same data type";
+    throw_function_error(function, os.str());
+  }
+  return const_span_of<T>(c);
+}
+
+// Boxes the records of a Lexis in a BoxSet, one record at a time. Built once
+// per call: it maps the BoxSet's dimensions to the Lexis time scales (by
+// name) and holds the scratch space for entry and exit points.
+template <TimeType T>
+class RecordBoxer {
+public:
+  // lex.dur must hold T. Throws std::invalid_argument, prefixed by
+  // `function`, if a dimension of `box_set` is not a time scale of the Lexis
+  // holding T; `user` names the BoxSet in that message.
+  RecordBoxer(
+    const Lexis& lx, const BoxSet& box_set, std::string_view user, std::string_view function
+  )
+    : dur_(const_span_of<T>(lx.lex_dur())) {
+    for (std::size_t d = 0; d < box_set.n_dims(); ++d) {
+      box_ts_.push_back(typed_time_scale<T>(lx, box_set.time_scale(d), user, function));
+    }
+    entry_.resize(box_ts_.size());
+    exit_.resize(box_ts_.size());
+  }
+
+  // Box the record at `row` in `boxes` (a ListBoxesOf<T> or GridBoxesOf<T> of
+  // the BoxSet given to the constructor): call on_piece(box, u_lo, u_hi) for
+  // every record-box, in walk order, and then, if test_exit, on_exit(box) for
+  // every box containing the exit point.
+  template <class Boxes, class OnPiece, class OnExit>
+  void box(const Boxes& boxes, std::size_t row, bool test_exit, OnPiece&& on_piece,
+           OnExit&& on_exit) {
+    const T dur = dur_[row];
+    for (std::size_t d = 0; d < entry_.size(); ++d) {
+      entry_[d] = box_ts_[d][row];
+      exit_[d] = static_cast<T>(entry_[d] + dur);
+    }
+    boxes.walk(std::span<const T>(entry_), dur, on_piece);
+    if (test_exit) {
+      boxes.for_each_containing(std::span<const T>(exit_), on_exit);
+    }
+  }
+
+private:
+  std::span<const T> dur_;
+  std::vector<std::span<const T>> box_ts_;
+  std::vector<T> entry_;
+  std::vector<T> exit_;
+};
+
+} // namespace detail
+
+// ---------------------------------------------------------------------------
 // Statistics
 // ---------------------------------------------------------------------------
 //
@@ -1781,8 +1889,10 @@ struct AggregateArgs {
 
 namespace detail {
 
+inline constexpr std::string_view main_function_name = "lexis_box_merge_compute_aggregate";
+
 [[noreturn]] inline void throw_main_error(const std::string& message) {
-  throw std::invalid_argument("lexis_box_merge_compute_aggregate: " + message);
+  throw_function_error(main_function_name, message);
 }
 
 // A resolved output column.
@@ -1813,39 +1923,12 @@ inline void add_int(const OutputSlot& s, std::size_t row, long long v) {
 // Typed views of the record columns used in the loop.
 template <TimeType T>
 struct RecordColumns {
-  std::vector<std::span<const T>> box_ts;    // per boxing dimension
   std::vector<std::span<const T>> merge_ts;  // per MergeTable dimension
-  std::span<const T> dur;
   std::span<const int> cst;
   std::span<const int> xst;
   std::span<const int> aggregation;  // empty: a single stratum
   std::span<const int> merge_strata; // empty: a single stratum
 };
-
-template <TimeType T>
-std::span<const T> typed_time_scale(const Lexis& lx, std::string_view name, std::string_view user) {
-  if (!lx.has_time_scale(name)) {
-    std::ostringstream os;
-    os << "time scale `" << name << "` of the " << user
-       << " is not a time scale of the Lexis; its time scales:";
-    for (const auto& ts : lx.time_scale_names()) {
-      os << " `" << ts << "`";
-    }
-    throw_main_error(os.str());
-  }
-  const df::Column& c = lx.time_scale(name);
-  if (!c.holds<T>()) {
-    std::ostringstream os;
-    os << "time scale `" << name << "` holds " << element_type_name(c)
-       << " but lex.dur holds " << time_type_name<T>()
-       << "; they must have the same data type";
-    throw_main_error(os.str());
-  }
-  return std::get<std::span<const T>>(
-    c.visit([](auto s) -> std::variant<std::span<const double>, std::span<const int>> {
-      return std::span<const typename decltype(s)::value_type>(s);
-    }));
-}
 
 inline std::span<const int> int_span(const df::Column& c) {
   return c.visit([](auto s) -> std::span<const int> {
@@ -1892,6 +1975,7 @@ void aggregate_records(
   const AggregateArgs& a,
   const df::Subset& subset,
   const RecordColumns<T>& rc,
+  RecordBoxer<T>& boxer,
   const std::vector<OutputSlot>& slots,
   bool need_exit,
   const Boxes& boxes,
@@ -1900,8 +1984,6 @@ void aggregate_records(
   constexpr bool merging = !std::same_as<Lookup, NoMerge>;
   const std::size_t n_boxes = boxes.n_boxes();
   const std::size_t n_agg = a.lexis.n_aggregation_strata();
-  std::vector<T> entry(rc.box_ts.size());
-  std::vector<T> exit_point(rc.box_ts.size());
   std::vector<T> point(rc.merge_ts.size());
 
   auto add_time = [&](const OutputSlot& s, std::size_t r, T len) {
@@ -1920,7 +2002,6 @@ void aggregate_records(
   };
 
   for_each_row(subset, [&](std::size_t row) {
-    const T dur = rc.dur[row];
     const int cst = rc.cst[row];
     const int xst = rc.xst[row];
     std::size_t agg = 0;
@@ -1949,13 +2030,9 @@ void aggregate_records(
         mstratum = static_cast<std::size_t>(k);
       }
     }
-    for (std::size_t d = 0; d < entry.size(); ++d) {
-      entry[d] = rc.box_ts[d][row];
-      exit_point[d] = static_cast<T>(entry[d] + dur);
-    }
     const std::size_t base = agg * n_boxes;
 
-    boxes.walk(std::span<const T>(entry), dur, [&](std::size_t box, T u_lo, T u_hi) {
+    auto on_piece = [&](std::size_t box, T u_lo, T u_hi) {
       const std::size_t r = base + box;
       const T len = static_cast<T>(u_hi - u_lo);
       [[maybe_unused]] std::size_t mrow = 0;
@@ -2000,21 +2077,21 @@ void aggregate_records(
             break;
         }
       }
-    });
+    };
 
     // The exit is in every box containing the exit point.
-    if (need_exit && cst != xst) {
-      boxes.for_each_containing(std::span<const T>(exit_point), [&](std::size_t box) {
-        const std::size_t r = base + box;
-        for (const auto& s : slots) {
-          if (s.stat.kind == StatisticKind::transitions ||
-              (s.stat.kind == StatisticKind::transitions_from_to &&
-               cst == s.stat.x && xst == s.stat.y)) {
-            add_count(s, r);
-          }
+    auto on_exit = [&](std::size_t box) {
+      const std::size_t r = base + box;
+      for (const auto& s : slots) {
+        if (s.stat.kind == StatisticKind::transitions ||
+            (s.stat.kind == StatisticKind::transitions_from_to &&
+             cst == s.stat.x && xst == s.stat.y)) {
+          add_count(s, r);
         }
-      });
-    }
+      }
+    };
+
+    boxer.box(boxes, row, need_exit && cst != xst, on_piece, on_exit);
   });
 }
 
@@ -2028,14 +2105,8 @@ void run_aggregate(const AggregateArgs& a) {
     throw_main_error(e.what());
   }
 
+  RecordBoxer<T> boxer(lx, a.boxing, "boxing BoxSet", main_function_name);
   RecordColumns<T> rc;
-  for (std::size_t d = 0; d < a.boxing.n_dims(); ++d) {
-    rc.box_ts.push_back(typed_time_scale<T>(lx, a.boxing.time_scale(d), "boxing BoxSet"));
-  }
-  rc.dur = std::get<std::span<const T>>(
-    lx.lex_dur().visit([](auto s) -> std::variant<std::span<const double>, std::span<const int>> {
-      return std::span<const typename decltype(s)::value_type>(s);
-    }));
   rc.cst = int_span(lx.lex_Cst());
   rc.xst = int_span(lx.lex_Xst());
   if (lx.has_aggregation_index_column()) {
@@ -2131,7 +2202,7 @@ void run_aggregate(const AggregateArgs& a) {
 
   if (!need_merge) {
     a.boxing.visit_typed<T>([&](const auto& boxes) {
-      aggregate_records<T>(a, subset, rc, slots, need_exit, boxes, NoMerge{});
+      aggregate_records<T>(a, subset, rc, boxer, slots, need_exit, boxes, NoMerge{});
     });
     return;
   }
@@ -2140,7 +2211,8 @@ void run_aggregate(const AggregateArgs& a) {
   if (mt.has_box_set()) {
     for (std::size_t d = 0; d < mt.box_set().n_dims(); ++d) {
       rc.merge_ts.push_back(
-        typed_time_scale<T>(lx, mt.box_set().time_scale(d), "MergeTable's BoxSet"));
+        typed_time_scale<T>(lx, mt.box_set().time_scale(d), "MergeTable's BoxSet",
+                            main_function_name));
     }
   }
   if (mt.has_stratum_column()) {
@@ -2152,7 +2224,7 @@ void run_aggregate(const AggregateArgs& a) {
   }
   a.boxing.visit_typed<T>([&](const auto& boxes) {
     mt.visit_typed<T>([&](const auto& lookup) {
-      aggregate_records<T>(a, subset, rc, slots, need_exit, boxes, lookup);
+      aggregate_records<T>(a, subset, rc, boxer, slots, need_exit, boxes, lookup);
     });
   });
 }
@@ -2168,6 +2240,138 @@ inline void lexis_box_merge_compute_aggregate(const AggregateArgs& args) {
   } else {
     detail::run_aggregate<int>(args);
   }
+}
+
+// ---------------------------------------------------------------------------
+// lexis_crop
+// ---------------------------------------------------------------------------
+//
+// Crop records in place to a single box: each record of the subset is
+// replaced by its record-box (see Boxing records), i.e. the part of its
+// follow-up inside the box. For a record with the record-box ]u_lo, u_hi]:
+//   - every time scale of the Lexis (also those not in the box) is moved to
+//     the start of the record-box: ts += u_lo;
+//   - if the exit point is in the box (the exit rule), the record keeps its
+//     exit: lex.dur -= u_lo, and lex.Xst is unchanged;
+//   - otherwise the record now ends at the box's edge without a transition:
+//     lex.dur = u_hi - u_lo and lex.Xst = lex.Cst.
+// E.g. ts_fut = 0, lex.dur = 1, lex.Cst = 0, lex.Xst = 1 cropped to
+// ts_fut = ]0.5, 0.75] becomes ts_fut = 0.5, lex.dur = 0.25, lex.Xst = 0.
+//
+// A record with no follow-up in the box is emptied: lex.dur = 0 and
+// lex.Xst = lex.Cst; its time scales are unchanged. Rows cannot be removed in
+// place, so the caller drops these, e.g. via a subset of lex.dur > 0. Rows
+// outside the subset are not touched.
+//
+// Requires writable time scales, lex.dur, and lex.Xst, and a BoxSet of
+// exactly one box whose time scales are time scales of the Lexis. No
+// assertions are called (run assert_lexis and assert_box_set first, as
+// appropriate); the subset is checked to be within the rows.
+//
+// Returns the number of records emptied. Throws std::invalid_argument on bad
+// input, before modifying anything.
+
+namespace detail {
+
+inline constexpr std::string_view crop_function_name = "lexis_crop";
+
+// A writable Column holding V as std::span<V>; throws if it is read-only or
+// holds another type.
+template <class V>
+std::span<V> writable_span_of(const df::Column& c, std::string_view role) {
+  if (!c.is_writable()) {
+    throw_function_error(crop_function_name,
+      std::string(role) + " (column `" + c.name() + "`) is read-only; lexis_crop "
+      "modifies it in place and needs a writable column");
+  }
+  if (!c.holds<V>()) {
+    std::ostringstream os;
+    os << role << " (column `" << c.name() << "`) holds " << element_type_name(c)
+       << " but lex.dur holds " << time_type_name<V>()
+       << "; they must have the same data type";
+    throw_function_error(crop_function_name, os.str());
+  }
+  return c.visit_writable([](auto s) -> std::span<V> {
+    if constexpr (std::same_as<typename decltype(s)::value_type, V>) {
+      return s;
+    } else {
+      return {};
+    }
+  });
+}
+
+template <TimeType T>
+std::size_t crop_records(const Lexis& lx, const BoxSet& box, const df::Subset& subset) {
+  try {
+    df::assert_subset(subset, lx.n_rows(), "subset");
+  } catch (const std::invalid_argument& e) {
+    throw_function_error(crop_function_name, e.what());
+  }
+  if (box.n_boxes() != 1) {
+    std::ostringstream os;
+    os << "the BoxSet must hold exactly one box; it holds " << box.n_boxes();
+    throw_function_error(crop_function_name, os.str());
+  }
+  RecordBoxer<T> boxer(lx, box, "box", crop_function_name);
+
+  // Everything written to, checked before anything is modified.
+  std::vector<std::span<T>> ts;
+  for (std::size_t k = 0; k < lx.n_time_scales(); ++k) {
+    ts.push_back(writable_span_of<T>(lx.time_scale(k), "time scale"));
+  }
+  const std::span<T> dur = writable_span_of<T>(lx.lex_dur(), "lex.dur");
+  const std::span<int> xst = writable_span_of<int>(lx.lex_Xst(), "lex.Xst");
+  const std::span<const int> cst = int_span(lx.lex_Cst());
+
+  std::size_t n_emptied = 0;
+  box.visit_typed<T>([&](const auto& boxes) {
+    for_each_row(subset, [&](std::size_t row) {
+      bool inside = false;
+      bool exit_inside = false;
+      T u_lo = T(0);
+      T u_hi = T(0);
+      boxer.box(
+        boxes, row, true,
+        [&](std::size_t, T lo, T hi) {
+          inside = true;
+          u_lo = lo;
+          u_hi = hi;
+        },
+        [&](std::size_t) { exit_inside = true; });
+      if (!inside) {
+        dur[row] = T(0);
+        xst[row] = cst[row];
+        ++n_emptied;
+        return;
+      }
+      for (auto& t : ts) {
+        t[row] = static_cast<T>(t[row] + u_lo);
+      }
+      if (exit_inside) {
+        dur[row] = static_cast<T>(dur[row] - u_lo);
+      } else {
+        dur[row] = static_cast<T>(u_hi - u_lo);
+        xst[row] = cst[row];
+      }
+    });
+  });
+  return n_emptied;
+}
+
+} // namespace detail
+
+// Crop the records of `subset` in place to the single box of `box`. See the
+// comment above.
+inline std::size_t lexis_crop(Lexis& lexis, const BoxSet& box, const df::Subset& subset) {
+  if (lexis.lex_dur().holds<double>()) {
+    return detail::crop_records<double>(lexis, box, subset);
+  }
+  return detail::crop_records<int>(lexis, box, subset);
+}
+
+// Crop all records of `lexis` in place to the single box of `box`.
+inline std::size_t lexis_crop(Lexis& lexis, const BoxSet& box) {
+  return lexis_crop(lexis, box, df::full_subset(lexis.n_rows()));
 }
 
 } // namespace lexis

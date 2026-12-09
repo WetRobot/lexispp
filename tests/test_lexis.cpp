@@ -63,7 +63,8 @@ static void test_construction_and_accessors() {
   CHECK(lx.merge_index_column().name() == "merge_stratum");
   CHECK(lx.has_aggregation_index_column() && lx.n_aggregation_strata() == 3);
 
-  // The frame holds the row-aligned columns, all read-only.
+  // The frame holds the row-aligned columns, read-only here because they
+  // were given as const data (Lexis keeps the writability it is given).
   CHECK((lx.frame().names() == std::vector<std::string>{
     "ts_fut", "ts_age", "lex.dur", "lex.Cst", "lex.Xst",
     "merge_stratum", "aggregation_stratum"}));

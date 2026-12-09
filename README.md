@@ -56,9 +56,11 @@ without knowing which column is which. Instead `Lexis` holds:
   `aggregation_index_column`;
 - `states`, `transitions`, `n_merge_strata`, and `n_aggregation_strata`.
 
-Columns are stored read-only (`Column::as_const()`): nothing in lexis.hpp
-writes to the records. The row subset to use (R's `subset`) is passed to the
-main function, not stored in `Lexis`.
+The record columns keep the writability they were given. Only `lexis_crop`
+writes to the records, and it requires writable time scales, `lex.dur`, and
+`lex.Xst`; everything else only reads them. `states` and `transitions` are
+stored read-only. The row subset to use (R's `subset`) is passed to the
+functions, not stored in `Lexis`.
 
 The constructor does the cheap checks, as `df::DataFrame` does: at least one
 time scale, at least one state, at least one transition, unique non-empty
@@ -332,7 +334,10 @@ compute summary statistics for each box of the BoxSet, here the intervals
   general programme, so that the data may be e.g. integers of months, integers
   of days, or whatever else the user decides.
 - Each record is walked through the BoxSet (see BoxSet: Interface). Each
-  piece `(box_id, u_lo, u_hi)` is a record-box.
+  piece `(box_id, u_lo, u_hi)` is a record-box. Boxing a record (its
+  record-boxes and the boxes containing its exit point) is a utility shared
+  with `lexis_crop` (`detail::RecordBoxer`), so both box records
+  identically.
 - The parts of a record outside every box of the boxing BoxSet are dropped
   silently: we only summarise what falls in the boxes. (Unlike merging, where
   finding no match is an error.)
@@ -498,3 +503,38 @@ the Column), like everything else. With `int` output, the additions are
 checked for overflow (R's integers are 32-bit; e.g. person-days over all
 records may exceed 2^31 - 1), and an overflow is an error naming the column
 and the output row.
+
+# lexis_crop
+
+`lexis_crop(lexis, box, subset)` crops records in place to a single box: each
+record of the subset (default: all rows) is replaced by its record-box, the
+part of its follow-up inside the box. It boxes records exactly as the main
+function does (the same `RecordBoxer`).
+
+E.g. the record `ts_fut = 0.0, lex.dur = 1.0, lex.Cst = 0, lex.Xst = 1`
+cropped to the box `ts_fut = ]0.5, 0.75]` becomes
+`ts_fut = 0.5, lex.dur = 0.25, lex.Cst = 0, lex.Xst = 0`: the transition no
+longer happens in the box.
+
+For a record with the record-box `]u_lo, u_hi]`:
+
+- every time scale of the `Lexis` is moved to the start of the record-box,
+  `ts += u_lo`, also those which are not dimensions of the box (e.g. age
+  moves with follow-up time);
+- if the exit point is in the box (the exit rule, see BoxSet: Interface), the
+  record keeps its exit: `lex.dur -= u_lo`, `lex.Xst` unchanged;
+- otherwise it now ends at the box's edge without a transition:
+  `lex.dur = u_hi - u_lo`, `lex.Xst = lex.Cst`.
+
+A record with no follow-up in the box is emptied: `lex.dur = 0` and
+`lex.Xst = lex.Cst`, time scales unchanged. Rows cannot be removed in place,
+so the caller drops them (e.g. by `lex.dur > 0`); the function returns the
+number of emptied records. Rows outside the subset are not touched.
+
+- The box is a `BoxSet` of exactly one box (e.g. a `ListBoxes` of one row, or
+  a `GridBoxes` with two breaks per dimension) over time scales of the
+  `Lexis`.
+- The time scales, `lex.dur`, and `lex.Xst` must be writable Columns.
+- Like the main function, it calls no assertions (run `assert_lexis` and
+  `assert_box_set` first, as appropriate), but checks that the subset is
+  within the rows. All checks are done before anything is modified.
