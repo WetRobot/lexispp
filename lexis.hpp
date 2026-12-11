@@ -11,10 +11,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -23,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -1875,6 +1878,23 @@ inline Statistic parse_statistic(std::string_view name) {
 // assert_lexis_and_merge_df first, as appropriate. Cheap checks that guard
 // memory safety are always done (subset bounds, strata in range, output
 // sizes).
+//
+// Threads: with n_threads > 1 the subset is split into n_threads contiguous
+// chunks, one per thread (the calling thread takes the first). Each chunk
+// adds to its own zeroed buffers, laid out as the output (int statistics in
+// long long); after all chunks finish, the buffers are summed in chunk order
+// and added to the output. Hence:
+//   - extra memory: n_threads x n_output_rows x n_statistics x 8 bytes;
+//   - the result is deterministic for a given n_threads, but double sums may
+//     differ in the last bits from another n_threads (summation order);
+//   - on a throw, the output is not modified (a serial run may leave it
+//     partially updated), and the error is the one a serial run would report
+//     (that of the first failing record in subset order);
+//   - no callbacks into the caller run on the worker threads, so bindings
+//     only need to release their interpreter lock (e.g. Python's GIL) around
+//     the call, if they hold one.
+// n_threads = 0 uses std::thread::hardware_concurrency(). The number of
+// threads is never more than the number of records.
 
 enum class MergeAt { mid, end };
 
@@ -1885,6 +1905,7 @@ struct AggregateArgs {
   const MergeTable* merge_table = nullptr;
   MergeAt at = MergeAt::mid;
   const df::DataFrame& output;
+  std::size_t n_threads = 1;  // 1: serial; 0: hardware concurrency
 };
 
 namespace detail {
@@ -1919,6 +1940,17 @@ inline void add_int(const OutputSlot& s, std::size_t row, long long v) {
   }
   s.i[row] = static_cast<int>(sum);
 }
+
+// Where the values of an OutputSlot are added. Exactly one pointer is set:
+//   - serial: the output column itself, d or i (i = OutputSlot::i, checked
+//     for int overflow at every addition);
+//   - threaded: a chunk's buffer, d or ll (the int sums are checked when the
+//     buffers are added to the output).
+struct SlotTarget {
+  double* d = nullptr;
+  int* i = nullptr;
+  long long* ll = nullptr;
+};
 
 // Typed views of the record columns used in the loop.
 template <TimeType T>
@@ -1970,38 +2002,67 @@ template <TimeType T>
 // No MergeTable lookup is needed.
 struct NoMerge {};
 
+// Stops a chunk of a threaded run once an earlier chunk (in subset order) has
+// failed: its error is the one reported, so later chunks need not finish.
+// Chunks before the failing one run to the end, as they may hold an earlier
+// error.
+struct ChunkStop {
+  const std::atomic<std::size_t>* first_failed = nullptr;  // null: serial
+  std::size_t chunk = 0;
+  bool requested() const noexcept {
+    return first_failed && first_failed->load(std::memory_order_relaxed) < chunk;
+  }
+};
+
+// Process the records at positions [begin, end) of `subset`, adding to
+// `targets` (one per slot). Everything else is only read, so calls on
+// disjoint position ranges with their own boxer and targets may run
+// concurrently.
 template <TimeType T, class Boxes, class Lookup>
 void aggregate_records(
   const AggregateArgs& a,
   const df::Subset& subset,
+  std::size_t begin,
+  std::size_t end,
   const RecordColumns<T>& rc,
   RecordBoxer<T>& boxer,
   const std::vector<OutputSlot>& slots,
+  std::span<const SlotTarget> targets,
   bool need_exit,
   const Boxes& boxes,
-  const Lookup& lookup
+  const Lookup& lookup,
+  ChunkStop stop
 ) {
   constexpr bool merging = !std::same_as<Lookup, NoMerge>;
   const std::size_t n_boxes = boxes.n_boxes();
   const std::size_t n_agg = a.lexis.n_aggregation_strata();
+  const std::size_t n_slots = slots.size();
   std::vector<T> point(rc.merge_ts.size());
 
-  auto add_time = [&](const OutputSlot& s, std::size_t r, T len) {
-    if (s.d) {
-      s.d[r] += static_cast<double>(len);
+  auto add_time = [&](std::size_t k, std::size_t r, T len) {
+    const SlotTarget& t = targets[k];
+    if (t.d) {
+      t.d[r] += static_cast<double>(len);
     } else if constexpr (std::same_as<T, int>) {
-      add_int(s, r, len);
+      if (t.i) {
+        add_int(slots[k], r, len);
+      } else {
+        t.ll[r] += len;
+      }
     }
   };
-  auto add_count = [&](const OutputSlot& s, std::size_t r) {
-    if (s.d) {
-      s.d[r] += 1.0;
+  auto add_count = [&](std::size_t k, std::size_t r) {
+    const SlotTarget& t = targets[k];
+    if (t.d) {
+      t.d[r] += 1.0;
+    } else if (t.i) {
+      add_int(slots[k], r, 1);
     } else {
-      add_int(s, r, 1);
+      t.ll[r] += 1;
     }
   };
 
-  for_each_row(subset, [&](std::size_t row) {
+  auto process = [&](std::size_t row) {
     const int cst = rc.cst[row];
     const int xst = rc.xst[row];
     std::size_t agg = 0;
@@ -2056,21 +2117,22 @@ void aggregate_records(
         }
         mrow = *found;
       }
-      for (const auto& s : slots) {
+      for (std::size_t k = 0; k < n_slots; ++k) {
+        const OutputSlot& s = slots[k];
         switch (s.stat.kind) {
           case StatisticKind::time:
-            add_time(s, r, len);
+            add_time(k, r, len);
             break;
           case StatisticKind::time_in_state:
             if (cst == s.stat.x) {
-              add_time(s, r, len);
+              add_time(k, r, len);
             }
             break;
           case StatisticKind::expected:
             if constexpr (merging) {
               const double h = s.h_double ? s.h_double[mrow]
                                           : static_cast<double>(s.h_int[mrow]);
-              s.d[r] += h * static_cast<double>(len);
+              targets[k].d[r] += h * static_cast<double>(len);
             }
             break;
           default:
@@ -2082,17 +2144,158 @@ void aggregate_records(
     // The exit is in every box containing the exit point.
     auto on_exit = [&](std::size_t box) {
       const std::size_t r = base + box;
-      for (const auto& s : slots) {
+      for (std::size_t k = 0; k < n_slots; ++k) {
+        const OutputSlot& s = slots[k];
         if (s.stat.kind == StatisticKind::transitions ||
             (s.stat.kind == StatisticKind::transitions_from_to &&
              cst == s.stat.x && xst == s.stat.y)) {
-          add_count(s, r);
+          add_count(k, r);
         }
       }
     };
 
     boxer.box(boxes, row, need_exit && cst != xst, on_piece, on_exit);
+  };
+
+  subset.visit([&](const auto& form) {
+    for (std::size_t i = begin; i < end; ++i) {
+      if (stop.requested()) {
+        return;
+      }
+      process(static_cast<std::size_t>(form[i]));
+    }
   });
+}
+
+inline std::size_t resolve_n_threads(std::size_t requested, std::size_t n_records) {
+  std::size_t n = requested;
+  if (n == 0) {
+    n = std::max<std::size_t>(1, std::thread::hardware_concurrency());
+  }
+  return std::max<std::size_t>(1, std::min(n, n_records));
+}
+
+// Run aggregate_records over the subset, serially or in threads (see the
+// comment above AggregateArgs).
+template <TimeType T, class Boxes, class Lookup>
+void aggregate(
+  const AggregateArgs& a,
+  const df::Subset& subset,
+  const RecordColumns<T>& rc,
+  const RecordBoxer<T>& boxer,
+  const std::vector<OutputSlot>& slots,
+  bool need_exit,
+  const Boxes& boxes,
+  const Lookup& lookup,
+  std::size_t n_out_rows
+) {
+  const std::size_t n_records = subset.size();
+  const std::size_t n_threads = resolve_n_threads(a.n_threads, n_records);
+
+  if (n_threads == 1) {
+    std::vector<SlotTarget> targets;
+    for (const auto& s : slots) {
+      targets.push_back({.d = s.d, .i = s.i});
+    }
+    RecordBoxer<T> b = boxer;
+    aggregate_records<T>(a, subset, 0, n_records, rc, b, slots, targets,
+                         need_exit, boxes, lookup, ChunkStop{});
+    return;
+  }
+
+  // Buffer offsets: slot k adds to d[d_off[k] ...] or ll[ll_off[k] ...].
+  std::size_t n_d = 0;
+  std::size_t n_ll = 0;
+  std::vector<std::size_t> offset(slots.size());
+  for (std::size_t k = 0; k < slots.size(); ++k) {
+    offset[k] = (slots[k].d ? n_d++ : n_ll++) * n_out_rows;
+  }
+
+  struct Chunk {
+    std::vector<double> d;
+    std::vector<long long> ll;
+    std::exception_ptr error;
+  };
+  std::vector<Chunk> chunks(n_threads);
+  std::atomic<std::size_t> first_failed{n_threads};
+
+  auto work = [&](std::size_t c) {
+    try {
+      Chunk& ch = chunks[c];
+      // Allocated (and zeroed) by the thread that uses it.
+      ch.d.assign(n_d * n_out_rows, 0.0);
+      ch.ll.assign(n_ll * n_out_rows, 0);
+      std::vector<SlotTarget> targets(slots.size());
+      for (std::size_t k = 0; k < slots.size(); ++k) {
+        if (slots[k].d) {
+          targets[k].d = ch.d.data() + offset[k];
+        } else {
+          targets[k].ll = ch.ll.data() + offset[k];
+        }
+      }
+      RecordBoxer<T> b = boxer;
+      aggregate_records<T>(a, subset, c * n_records / n_threads,
+                           (c + 1) * n_records / n_threads, rc, b, slots, targets,
+                           need_exit, boxes, lookup, ChunkStop{&first_failed, c});
+    } catch (...) {
+      chunks[c].error = std::current_exception();
+      std::size_t f = first_failed.load(std::memory_order_relaxed);
+      while (c < f && !first_failed.compare_exchange_weak(f, c, std::memory_order_relaxed)) {
+      }
+    }
+  };
+
+  {
+    std::vector<std::jthread> workers;  // joined at the end of this scope
+    workers.reserve(n_threads - 1);
+    for (std::size_t c = 1; c < n_threads; ++c) {
+      workers.emplace_back(work, c);
+    }
+    work(0);
+  }
+
+  // Chunks before the first failing one ran to the end without error, so its
+  // error is the one a serial run would have thrown.
+  for (const Chunk& ch : chunks) {
+    if (ch.error) {
+      std::rethrow_exception(ch.error);
+    }
+  }
+
+  // Sum the buffers in chunk order into the first one.
+  Chunk& sum = chunks[0];
+  for (std::size_t c = 1; c < n_threads; ++c) {
+    for (std::size_t j = 0; j < sum.d.size(); ++j) {
+      sum.d[j] += chunks[c].d[j];
+    }
+    for (std::size_t j = 0; j < sum.ll.size(); ++j) {
+      sum.ll[j] += chunks[c].ll[j];
+    }
+  }
+
+  // Check the int sums before writing anything, so a throw leaves the output
+  // as it was.
+  for (std::size_t k = 0; k < slots.size(); ++k) {
+    const OutputSlot& s = slots[k];
+    if (s.i) {
+      for (std::size_t r = 0; r < n_out_rows; ++r) {
+        const long long v = static_cast<long long>(s.i[r]) + sum.ll[offset[k] + r];
+        if (v > std::numeric_limits<int>::max() || v < std::numeric_limits<int>::min()) {
+          throw_int_overflow(s, r);
+        }
+      }
+    }
+  }
+  for (std::size_t k = 0; k < slots.size(); ++k) {
+    const OutputSlot& s = slots[k];
+    for (std::size_t r = 0; r < n_out_rows; ++r) {
+      if (s.d) {
+        s.d[r] += sum.d[offset[k] + r];
+      } else {
+        s.i[r] = static_cast<int>(s.i[r] + sum.ll[offset[k] + r]);
+      }
+    }
+  }
 }
 
 template <TimeType T>
@@ -2202,7 +2405,7 @@ void run_aggregate(const AggregateArgs& a) {
 
   if (!need_merge) {
     a.boxing.visit_typed<T>([&](const auto& boxes) {
-      aggregate_records<T>(a, subset, rc, boxer, slots, need_exit, boxes, NoMerge{});
+      aggregate<T>(a, subset, rc, boxer, slots, need_exit, boxes, NoMerge{}, n_out_rows);
     });
     return;
   }
@@ -2224,7 +2427,7 @@ void run_aggregate(const AggregateArgs& a) {
   }
   a.boxing.visit_typed<T>([&](const auto& boxes) {
     mt.visit_typed<T>([&](const auto& lookup) {
-      aggregate_records<T>(a, subset, rc, boxer, slots, need_exit, boxes, lookup);
+      aggregate<T>(a, subset, rc, boxer, slots, need_exit, boxes, lookup, n_out_rows);
     });
   });
 }
@@ -2233,7 +2436,8 @@ void run_aggregate(const AggregateArgs& a) {
 
 // See the comment above AggregateArgs and README.md: Main function. Throws
 // std::invalid_argument with an informative message on bad input. On a
-// throw, the output may be partially updated.
+// throw, the output is unchanged if more than one thread ran, and may be
+// partially updated otherwise.
 inline void lexis_box_merge_compute_aggregate(const AggregateArgs& args) {
   if (args.lexis.lex_dur().holds<double>()) {
     detail::run_aggregate<double>(args);

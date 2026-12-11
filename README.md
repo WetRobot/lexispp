@@ -314,7 +314,9 @@ time scale mapping, the output storage (see aggregating), and that every
 value column a statistic uses exists. It also checks what would otherwise
 read or write out of bounds: the subset is within the rows, and the
 aggregation and merge strata of the records it visits are in range. If it
-throws, the output may already be partially updated. The caller is expected to run the
+throws, the output may already be partially updated when it ran on one
+thread, and is unchanged when it ran on several (see threads). The caller is
+expected to run the
 assertions first, as appropriate:
 
 - `assert_lexis(lexis, subset)`;
@@ -449,6 +451,31 @@ results. In the end the R function produces a table with the columns from
   summed.
 - The main function checks that every output column is writable and has
   `n_aggregation_strata * n_boxes` rows.
+
+### Threads
+
+`Args::n_threads` (default 1: serial; 0: `std::thread::hardware_concurrency()`)
+runs the loop over the records on several threads, using only `std::thread`,
+so no compiler flags beyond `-pthread` and no runtime (OpenMP, TBB) are
+needed. That keeps the header usable from both the R and a Python binding.
+
+- The subset is split into `n_threads` contiguous chunks (never more chunks
+  than records); the calling thread processes the first.
+- Each chunk adds to its own zeroed buffers laid out as the output storage
+  (int statistics in `long long`), so threads never write to shared memory.
+  Extra memory: `n_threads * n_aggregation_strata * n_boxes * n_statistics * 8`
+  bytes; choose `n_threads` with that in mind for large grids.
+- When all chunks are done, the buffers are summed in chunk order and added
+  to the output. The result is deterministic for a given `n_threads`, but
+  double sums may differ in the last bits between different `n_threads`.
+- Integer overflow is checked on the sums, before anything is written. On any
+  error the output is left unchanged, and the error is the one a serial run
+  would report: chunks after a failing chunk stop early, earlier chunks run
+  to the end.
+- Nothing calls back into the binding from a worker thread. A binding that
+  holds an interpreter lock releases it around the call (e.g. Python's GIL);
+  the R binding must not call the R API while the call runs, and the R
+  session cannot be interrupted until the call returns.
 
 ### Statistics are requested by column name
 

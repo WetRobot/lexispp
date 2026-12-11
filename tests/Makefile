@@ -8,7 +8,7 @@ test: $(TESTS)
 	@for t in $(TESTS); do echo "== $$t"; ./$$t || exit 1; done
 
 %: %.cpp ../lexis.hpp ../df/df.hpp ../df/tests/harness.hpp
-	$(CXX) $(CXXFLAGS) $< -o $@
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
 
 clean:
 	rm -f $(TESTS)
