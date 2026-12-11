@@ -2,7 +2,7 @@ The main function might be named lexis_box_merge_compute_aggregate.
 
 lexis.hpp builds on df.hpp (`Column`, `DataFrame`, `Subset`, the `ValueColumn`
 and `IndexColumn` concepts). Like df.hpp it does not depend on R; the R
-binding (lexiscpp) only translates R objects into these types.
+binding (lexisppr) only translates R objects into these types.
 
 # Lexis
 
