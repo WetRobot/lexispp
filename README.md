@@ -4,6 +4,10 @@ lexis.hpp builds on df.hpp (`Column`, `DataFrame`, `Subset`, the `ValueColumn`
 and `IndexColumn` concepts). Like df.hpp it does not depend on R; the R
 binding (lexisppr) only translates R objects into these types.
 
+df.hpp comes from [dfpp](https://github.com/WetRobot/dfpp), included as the
+git submodule `df/`. Clone with `git clone --recurse-submodules`, or run
+`git submodule update --init` after a plain clone.
+
 # Lexis
 
 A `Lexis` class comprises

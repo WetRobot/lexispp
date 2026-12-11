@@ -1,6 +1,6 @@
 // Unit tests for lexis::Lexis and lexis::assert_lexis.
 //
-// Build and run: make -C src/lexis/tests
+// Build and run (from the repository root): make -C tests
 
 #include "../lexis.hpp"
 #include "../df/tests/harness.hpp"

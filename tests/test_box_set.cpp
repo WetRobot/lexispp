@@ -1,7 +1,7 @@
 // Unit tests for lexis::BoxSet, its forms, typed views, walking, locating,
 // and the BoxSet assertions.
 //
-// Build and run: make -C src/lexis/tests
+// Build and run (from the repository root): make -C tests
 
 #include "../lexis.hpp"
 #include "../df/tests/harness.hpp"

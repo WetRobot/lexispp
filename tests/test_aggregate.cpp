@@ -1,7 +1,7 @@
 // Unit tests for lexis::parse_statistic and
 // lexis::lexis_box_merge_compute_aggregate.
 //
-// Build and run: make -C src/lexis/tests
+// Build and run (from the repository root): make -C tests
 
 #include "../lexis.hpp"
 #include "../df/tests/harness.hpp"
